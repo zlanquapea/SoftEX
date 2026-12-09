@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { atLeast, isAdmin, type Auth } from '../access.js';
-import type { Row } from '../db.js';
+import type { Database, Row } from '../db.js';
 import { audit, authOf, notify, type Ctx } from '../context.js';
 import { csvCell } from '../csv.js';
 import { addDays, DAY, eachDay, HHMM, localDay, parseWorkDays, toMinutes, validTimeZone, wallClock, weekday, weekStart, zonedToUtc } from '../hrtime.js';
@@ -116,6 +116,43 @@ export function dayFacts(input: {
   };
 }
 
+/** Hours for one person over a span, for pay: closed stretches only, split into regular time and overtime. */
+export interface PayableHours {
+  regular_minutes: number;
+  overtime_minutes: number;
+  /** Clock-ins from before today with no clock-out: not paid until someone fixes them. */
+  missed_clock_outs: number;
+}
+
+/**
+ * The hours a person is paid for between two dates. Only stretches with both a clock-in and a
+ * clock-out count; overtime is time beyond their scheduled day (or any time on a day off or a
+ * public holiday), the same rule as the attendance report.
+ */
+export async function payableHours(db: Database, workspaceId: string, e: Row, first: string, last: string): Promise<PayableHours> {
+  const ws = await db.get('SELECT hr_timezone, hr_grace_minutes FROM workspaces WHERE id = ?', workspaceId);
+  const tz = validTimeZone(String(ws?.hr_timezone ?? 'UTC')) ? String(ws!.hr_timezone) : 'UTC';
+  const settings = { timezone: tz, grace: Number(ws?.hr_grace_minutes ?? 10) };
+  const today = localDay(Date.now(), tz);
+  const holidays = new Map((await db.all('SELECT date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ?', workspaceId, first, last)).map((h) => [h.date as string, h.name as string]));
+  const sessions = await db.all('SELECT * FROM attendance WHERE employee_id = ? AND work_date >= ? AND work_date <= ?', e.id, first, last);
+  const out: PayableHours = { regular_minutes: 0, overtime_minutes: 0, missed_clock_outs: 0 };
+  for (const date of eachDay(first, last)) {
+    const day = sessions.filter((x) => x.work_date === date);
+    out.missed_clock_outs += day.filter((x) => !x.clock_out && date < today).length;
+    const closed = day.filter((x) => x.clock_out);
+    if (!closed.length) continue;
+    const f = dayFacts({ date, employee: { ...e, start_date: null, end_date: null }, sessions: closed, onLeave: false, holiday: holidays.get(date) ?? null, settings });
+    out.overtime_minutes += f.overtime_minutes;
+    out.regular_minutes += f.minutes - f.overtime_minutes;
+  }
+  return out;
+}
+
+/** Pay for hours at a rate, with overtime at `overtimePercent` of the rate (150 = time and a half). */
+export const payForHours = (h: { regular_minutes: number; overtime_minutes: number }, rateCents: number, overtimePercent: number) =>
+  Math.round((h.regular_minutes / 60) * rateCents) + Math.round((h.overtime_minutes / 60) * rateCents * (overtimePercent / 100));
+
 /**
  * Time and attendance: clocking in and out (from your own account, or at a shared kiosk with a PIN),
  * the daily register for managers, monthly reports, corrections, public holidays and the HR clock.
@@ -131,6 +168,7 @@ export function attendanceRouter(ctx: Ctx) {
     const tz = String(ws?.hr_timezone ?? 'UTC');
     return { timezone: validTimeZone(tz) ? tz : 'UTC', grace: Number(ws?.hr_grace_minutes ?? 10) };
   };
+  const overtimePercent = async (workspaceId: string) => Number((await db.get('SELECT hr_overtime_percent FROM workspaces WHERE id = ?', workspaceId))?.hr_overtime_percent ?? 150);
   const holidaysBetween = async (workspaceId: string, first: string, last: string) =>
     new Map((await db.all('SELECT date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ?', workspaceId, first, last)).map((h) => [h.date as string, h.name as string]));
   const myEmployee = (auth: Auth) => db.get('SELECT * FROM employees WHERE workspace_id = ? AND user_id = ?', auth.workspaceId, auth.userId);
@@ -287,6 +325,8 @@ export function attendanceRouter(ctx: Ctx) {
     const todayFacts = summary.days.find((d) => d.date === today)!;
     res.json({
       employee: { id: me.id, name: me.name, has_kiosk_pin: !!me.kiosk_pin_hash },
+      // Your own pay, so hourly staff can see what this week's hours come to.
+      pay: me.pay_type === 'hourly' && Number(me.hourly_rate_cents) > 0 ? { hourly_rate_cents: Number(me.hourly_rate_cents), overtime_percent: await overtimePercent(auth.workspaceId), week_cents: payForHours({ regular_minutes: summary.totals.worked_minutes - summary.totals.overtime_minutes, overtime_minutes: summary.totals.overtime_minutes }, Number(me.hourly_rate_cents), await overtimePercent(auth.workspaceId)) } : null,
       timezone: settings.timezone,
       grace_minutes: settings.grace,
       today,
@@ -602,20 +642,20 @@ export function attendanceRouter(ctx: Ctx) {
     const auth = authOf(req);
     await guard(auth);
     const s = await settingsOf(auth.workspaceId);
-    res.json({ timezone: s.timezone, grace_minutes: s.grace });
+    res.json({ timezone: s.timezone, grace_minutes: s.grace, overtime_percent: await overtimePercent(auth.workspaceId) });
   });
 
   r.patch('/hr/settings', async (req, res) => {
     const auth = authOf(req);
     await guard(auth);
     if (!isAdmin(auth)) throw forbidden('Only admins and owners can change HR settings');
-    const b = parsePatch(z.object({ timezone: z.string().max(64), graceMinutes: z.number().int().min(0).max(120) }).partial(), req.body);
+    const b = parsePatch(z.object({ timezone: z.string().max(64), graceMinutes: z.number().int().min(0).max(120), overtimePercent: z.number().int().min(100).max(300) }).partial(), req.body);
     if (b.timezone !== undefined && !validTimeZone(b.timezone)) throw badRequest('That isn’t a time zone we know. Try one like Africa/Monrovia.');
-    await db.update('workspaces', auth.workspaceId, { hr_timezone: b.timezone, hr_grace_minutes: b.graceMinutes });
+    await db.update('workspaces', auth.workspaceId, { hr_timezone: b.timezone, hr_grace_minutes: b.graceMinutes, hr_overtime_percent: b.overtimePercent });
     await audit(ctx, auth.workspaceId, auth.userId, 'hr.settings_changed', 'workspace', auth.workspaceId, b);
     await changed(auth.workspaceId);
     const s = await settingsOf(auth.workspaceId);
-    res.json({ timezone: s.timezone, grace_minutes: s.grace });
+    res.json({ timezone: s.timezone, grace_minutes: s.grace, overtime_percent: await overtimePercent(auth.workspaceId) });
   });
 
   return r;

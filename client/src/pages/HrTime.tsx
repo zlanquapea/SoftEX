@@ -63,6 +63,7 @@ interface Schedule {
 }
 interface ClockData {
   employee: { id: string; name: string; has_kiosk_pin: boolean } | null;
+  pay?: { hourly_rate_cents: number; overtime_percent: number; week_cents: number } | null;
   timezone: string;
   grace_minutes?: number;
   today: string;
@@ -170,6 +171,7 @@ const elapsed = (fromIso: string, now: number) => {
 /** Clock in and out, with a live timer, today's and this week's hours, and lateness against your schedule. */
 export function ClockCard() {
   const act = useAction();
+  const currency = useSession().me!.workspace.currency ?? 'USD';
   const { data, error, reload } = useApi<ClockData>('/hr/clock');
   const [note, setNote] = useState('');
   const [noting, setNoting] = useState(false);
@@ -254,6 +256,11 @@ export function ClockCard() {
           <span>
             <strong className="tabular-nums">{duration(weekMinutes)}</strong> <span className="text-muted-foreground">this week</span>
           </span>
+          {data.pay && (
+            <span title={`At ${formatMoney(data.pay.hourly_rate_cents, currency)} an hour, overtime ×${data.pay.overtime_percent / 100}, before allowances and deductions`}>
+              <strong className="tabular-nums">{formatMoney(data.pay.week_cents, currency)}</strong> <span className="text-muted-foreground">earned this week, from finished shifts</span>
+            </span>
+          )}
           <Button size="sm" variant="link" className="ml-auto h-auto px-0" onClick={() => setPinOpen(true)}>
             <Icon name="lock" size={14} data-icon="inline-start" /> {data.employee.has_kiosk_pin ? 'Change kiosk PIN' : 'Set a kiosk PIN'}
           </Button>
@@ -881,12 +888,13 @@ export function OrgChart({ employees, onOpen }: { employees: OrgPerson[]; onOpen
 export function HrSettings() {
   const act = useAction();
   const confirm = useConfirm();
-  const { data, reload } = useApi<{ timezone: string; grace_minutes: number }>('/hr/settings');
+  const { data, reload } = useApi<{ timezone: string; grace_minutes: number; overtime_percent: number }>('/hr/settings');
   const year = new Date().getFullYear();
   const [y, setY] = useState(year);
   const { data: holidays, reload: reloadHolidays } = useApi<{ id: string; date: string; name: string }[]>(`/hr/holidays?year=${y}`, [y]);
   const [tz, setTz] = useState<string | null>(null);
   const [grace, setGrace] = useState<string | null>(null);
+  const [overtime, setOvertime] = useState<string | null>(null);
   const [hDate, setHDate] = useState('');
   const [hName, setHName] = useState('');
   useRealtime((e) => e.type === 'hr.updated' && (reload(), reloadHolidays()));
@@ -900,7 +908,9 @@ export function HrSettings() {
   if (!data) return <LoadingRows rows={3} />;
   const tzValue = tz ?? data.timezone;
   const graceValue = grace ?? String(data.grace_minutes);
-  const dirty = tzValue !== data.timezone || Number(graceValue) !== data.grace_minutes;
+  const overtimeValue = overtime ?? String(data.overtime_percent);
+  const overtimeOk = Number(overtimeValue) >= 100 && Number(overtimeValue) <= 300;
+  const dirty = tzValue !== data.timezone || Number(graceValue) !== data.grace_minutes || Number(overtimeValue) !== data.overtime_percent;
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
@@ -915,9 +925,10 @@ export function HrSettings() {
           className="flex flex-col gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (await act(() => api.patch('/hr/settings', { timezone: tzValue, graceMinutes: Number(graceValue) }), 'HR settings saved')) {
+            if (await act(() => api.patch('/hr/settings', { timezone: tzValue, graceMinutes: Number(graceValue), overtimePercent: Number(overtimeValue) }), 'HR settings saved')) {
               setTz(null);
               setGrace(null);
+              setOvertime(null);
               reload();
             }
           }}
@@ -933,8 +944,11 @@ export function HrSettings() {
           <FormField label="Grace period (minutes)" hint="Clocking in within this many minutes of the start time isn’t counted as late.">
             <Input inputMode="numeric" className="w-28" value={graceValue} onChange={(e) => setGrace(e.target.value.replace(/\D/g, '').slice(0, 3))} />
           </FormField>
+          <FormField label="Overtime pay (% of the hourly rate)" hint="For hourly staff: time beyond their working day, and any time on a day off or a holiday. 150 is time and a half." error={overtimeOk ? undefined : 'Between 100 and 300'}>
+            <Input inputMode="numeric" className="w-28" value={overtimeValue} onChange={(e) => setOvertime(e.target.value.replace(/\D/g, '').slice(0, 3))} />
+          </FormField>
           <FormActions>
-            <Button type="submit" disabled={!dirty || !tzValue || Number(graceValue) > 120}>
+            <Button type="submit" disabled={!dirty || !tzValue || Number(graceValue) > 120 || !overtimeOk}>
               Save
             </Button>
           </FormActions>
@@ -1009,7 +1023,7 @@ export function HrSettings() {
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
 /** Open a clean, printable payslip in a new window (print or save as PDF from there). */
-export function printPayslip(p: { workspace: string; period: string; name: string; jobTitle?: string; paymentDetails?: string; base: number; allowances: number; deductions: number; net: number; note?: string; status?: string; currency: string }) {
+export function printPayslip(p: { workspace: string; period: string; name: string; jobTitle?: string; paymentDetails?: string; hours?: string; base: number; allowances: number; deductions: number; net: number; note?: string; status?: string; currency: string }) {
   const w = window.open('', '_blank', 'noopener=no,width=720,height=900');
   if (!w) {
     notify('Allow pop-ups for this site to print payslips', 'info');
@@ -1031,7 +1045,7 @@ export function printPayslip(p: { workspace: string; period: string; name: strin
 <header><div><div class="tag">Payslip</div><h1>${esc(p.workspace)}</h1></div><div style="text-align:right"><strong>${esc(monthLabel(p.period))}</strong><div class="muted">${esc(p.status ? p.status[0].toUpperCase() + p.status.slice(1) : '')}</div></div></header>
 <dl><dt>Name</dt><dd><strong>${esc(p.name)}</strong></dd>${p.jobTitle ? `<dt>Role</dt><dd>${esc(p.jobTitle)}</dd>` : ''}${p.paymentDetails ? `<dt>Paid to</dt><dd>${esc(p.paymentDetails)}</dd>` : ''}</dl>
 <table><tbody>
-<tr><td>Salary</td><td>${m(p.base)}</td></tr>
+<tr><td>${p.hours ? `Hours worked<br><span class="muted" style="font-size:12px">${esc(p.hours)}</span>` : 'Salary'}</td><td>${m(p.base)}</td></tr>
 <tr><td>Allowances</td><td>+ ${m(p.allowances)}</td></tr>
 <tr><td>Deductions</td><td>− ${m(p.deductions)}</td></tr>
 <tr class="net"><td>Net pay</td><td>${m(p.net)}</td></tr>

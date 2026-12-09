@@ -36,15 +36,15 @@ test('The kiosk: staff without an account clock in with a PIN, and leaving it ta
   await expect(page).toHaveURL(/\/hr\/kiosk$/);
   await expect(page.getByText('Tap your name')).toBeVisible();
 
-  await page.locator('.kiosk-person').filter({ hasText: 'Joseph Flomo' }).click();
-  const pad = page.getByRole('dialog', { name: 'Joseph Flomo' });
+  await page.locator('.kiosk-person').filter({ hasText: 'Esther Kollie' }).click();
+  const pad = page.getByRole('dialog', { name: 'Esther Kollie' });
   for (const k of '1357') await pad.getByRole('button', { name: k, exact: true }).click();
   await pad.getByRole('button', { name: 'OK' }).click();
   await expect(pad.getByRole('alert')).toContainText('tries left');
-  // His real PIN, typed on a keyboard this time.
-  await page.keyboard.type('4826');
+  // Her real PIN, typed on a keyboard this time.
+  await page.keyboard.type('3917');
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('heading', { name: /(Good (morning|afternoon|evening)|See you soon), Joseph/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /(Good (morning|afternoon|evening)|See you soon), Esther/ })).toBeVisible();
   await page.getByRole('button', { name: 'Done' }).click();
 
   await page.getByRole('button', { name: 'Exit' }).click();

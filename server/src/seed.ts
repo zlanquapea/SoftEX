@@ -350,7 +350,8 @@ await ledger('Leo Ramos', leo.id, { jobTitle: 'Operations Manager', department: 
 await ledger('Jordan Wells', jordan.id, { jobTitle: 'Product Designer', department: 'Design', managerId: hrMaya.id, salaryCents: 260_000, startDate: day(-300) });
 await ledger('Nina Kaur', nina.id, { jobTitle: 'User Researcher', department: 'Research', managerId: hrMaya.id, salaryCents: 240_000, startDate: day(-200) });
 const hrLeo = (await alex.get<any[]>('/hr/employees')).find((e) => e.name === 'Leo Ramos');
-const hrJoseph = await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', salaryCents: 90_000, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456', scheduleStart: '07:00', scheduleEnd: '13:00', workDays: [1, 2, 3, 4, 5, 6], kioskPin: '4826' });
+const hrJoseph = await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', payType: 'hourly', hourlyRateCents: 450, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456', scheduleStart: '07:00', scheduleEnd: '13:00', workDays: [1, 2, 3, 4, 5, 6], kioskPin: '4826' });
+await ledger('Esther Kollie', null, { jobTitle: 'Office Cleaner', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', salaryCents: 60_000, startDate: day(-90), scheduleStart: '06:00', scheduleEnd: '12:00', kioskPin: '3917' });
 
 // Time and attendance: the office clock, Liberia's public holidays, and two weeks of clocking in and out.
 await alex.patch('/hr/settings', { timezone: 'Africa/Monrovia', graceMinutes: 10 });
@@ -408,13 +409,14 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
     if (e) await alex.patch(`/hr/employees/${e.id}`, { kioskPin: pin });
   }
 }
+// This month's payroll draft, made after the attendance above so Joseph's hours are paid.
+await alex.post('/hr/payroll', { period: new Date().toISOString().slice(0, 7) });
 const leaveStart = (() => {
   const d = new Date(Date.now() + 21 * 86_400_000);
   d.setUTCDate(d.getUTCDate() + ((8 - d.getUTCDay()) % 7));
   return d.toISOString().slice(0, 10);
 })();
 await nina.c.post('/hr/leave', { kind: 'annual', startDate: leaveStart, endDate: new Date(Date.parse(`${leaveStart}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10), reason: 'Visiting family in Gbarnga' });
-await alex.post('/hr/payroll', { period: new Date().toISOString().slice(0, 7) });
 
 // Inventory: what the studio keeps in stock, a supplier, and an order on its way.
 const supply = await alex.post('/inventory/suppliers', { name: 'Monrovia Office Supply', contactName: 'Patience Doe', email: 'sales@mos.example', phone: '+231 88 600 0700' });
@@ -443,5 +445,5 @@ Sign in with any of these accounts (password: ${PASSWORD}):
   nina@acme.test    Member
   casey@northwind.test  Guest (sees only #client-northwind)
 
-HR kiosk PINs (/hr/kiosk): Alex 4071, Maya 5193, Leo 6482, Jordan 7305, Nina 8264, Joseph Flomo (no account) 4826
+HR kiosk PINs (/hr/kiosk): Alex 4071, Maya 5193, Leo 6482, Jordan 7305, Nina 8264, Joseph Flomo 4826 and Esther Kollie 3917 (no accounts)
 `);

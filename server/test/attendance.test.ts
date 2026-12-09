@@ -217,7 +217,7 @@ describe('Time and attendance', () => {
     const { a, staff, sia } = await people();
     expect((await staff.agent.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos' })).status).toBe(403);
     expect((await a.patch('/api/hr/settings').send({ timezone: 'Mars/Olympus' })).status).toBe(400);
-    expect((await a.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos', graceMinutes: 5 }).expect(200)).body).toEqual({ timezone: 'Africa/Lagos', grace_minutes: 5 });
+    expect((await a.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos', graceMinutes: 5 }).expect(200)).body).toEqual({ timezone: 'Africa/Lagos', grace_minutes: 5, overtime_percent: 150 });
     expect((await staff.agent.get('/api/hr/settings')).body.grace_minutes).toBe(5);
     expect((await a.patch('/api/hr/settings').send({ graceMinutes: 15 }).expect(200)).body.timezone).toBe('Africa/Lagos');
 
@@ -238,3 +238,64 @@ describe('Time and attendance', () => {
     expect(sia.id).toBeTruthy();
   });
 });
+
+describe('Hourly pay from attendance', () => {
+  it('pays hourly staff for the hours they clocked, with overtime, and guards approval', async () => {
+    env = setup();
+    const owner = await registerOwner(env, 'Ada Owner');
+    const staff = await invite(env, owner.agent, 'member', {}, 'Hal Hourly');
+    const a = owner.agent;
+    // Hal is paid $10.00 an hour, Monday to Friday, 09:00 to 17:00; Sal is salaried.
+    const hal = (await a.post('/api/hr/employees').send({ name: 'Hal Hourly', userId: staff.id, payType: 'hourly', hourlyRateCents: 1000 }).expect(201)).body;
+    expect(hal).toMatchObject({ pay_type: 'hourly', hourly_rate_cents: 1000 });
+    await a.post('/api/hr/employees').send({ name: 'Sal Salaried', salaryCents: 200_000 }).expect(201);
+    await a.post('/api/hr/employees').send({ name: 'Rae No Rate', payType: 'hourly' }).expect(201);
+    expect((await a.get('/api/hr/settings')).body.overtime_percent).toBe(150);
+    expect((await a.patch('/api/hr/settings').send({ overtimePercent: 50 })).status).toBe(400);
+
+    // Last month: a normal Monday, a Tuesday with two hours over, and two hours on a Saturday.
+    const d = new Date();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() - 1);
+    while (d.getUTCDay() !== 1) d.setUTCDate(d.getUTCDate() + 1);
+    const monday = d.toISOString().slice(0, 10);
+    const period = monday.slice(0, 7);
+    const add = (date: string, start: string, end: string) => a.post('/api/hr/attendance').send({ employeeId: hal.id, date, start, end, note: 'From the paper sheet' }).expect(201);
+    await add(monday, '09:00', '17:00');
+    await add(addDays(monday, 1), '09:00', '19:00');
+    await add(addDays(monday, 5), '10:00', '12:00');
+
+    const run = (await a.post('/api/hr/payroll').send({ period }).expect(201)).body;
+    expect(run.payslips.map((p: { employee: { name: string } }) => p.employee.name)).toEqual(['Hal Hourly', 'Sal Salaried']);
+    const slip = run.payslips.find((p: { employee: { name: string } }) => p.employee.name === 'Hal Hourly');
+    // 16h regular at $10, 4h overtime at $15.
+    expect(slip).toMatchObject({ base_cents: 22_000, net_cents: 22_000, hours: { rate_cents: 1000, regular_minutes: 960, overtime_minutes: 240, overtime_percent: 150 }, hours_changed: false });
+    expect(run.payslips.find((p: { employee: { name: string } }) => p.employee.name === 'Sal Salaried').hours).toBeNull();
+
+    // An allowance survives a recalculation; a late correction must be picked up before approving.
+    await a.patch(`/api/hr/payroll/${run.id}/payslips/${slip.id}`).send({ allowancesCents: 500 }).expect(200);
+    await add(addDays(monday, 2), '09:00', '13:00');
+    expect((await a.get(`/api/hr/payroll/${run.id}`)).body.payslips.find((p: { id: string }) => p.id === slip.id).hours_changed).toBe(true);
+    expect((await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'approved' })).body.error).toContain('Recalculate hours');
+    const recalculated = (await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200)).body.payslips.find((p: { id: string }) => p.id === slip.id);
+    expect(recalculated).toMatchObject({ base_cents: 26_000, allowances_cents: 500, net_cents: 26_500, hours_changed: false });
+
+    // A clock-in with no clock-out blocks approval until it's fixed.
+    const db = env.softex.ctx.db;
+    await db.insert('attendance', { id: 'open-one', workspace_id: (await db.get('SELECT workspace_id FROM employees WHERE id = ?', hal.id))!.workspace_id, employee_id: hal.id, work_date: addDays(monday, 3), clock_in: `${addDays(monday, 3)}T09:00:00.000Z`, clock_out: null, source: 'self', note: '', created_at: now(), updated_at: now() });
+    expect((await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'approved' })).body.error).toContain('Hal Hourly has clock-ins with no clock-out');
+    await a.patch('/api/hr/attendance/open-one').send({ end: '11:00', note: 'Left at 11' }).expect(200);
+    await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200);
+    await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'approved' }).expect(200);
+    expect((await a.post(`/api/hr/payroll/${run.id}/hours`)).status).toBe(400); // locked once approved
+
+    // Hal sees his payslip with the hours, and this week's hours as money.
+    await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'paid' }).expect(200);
+    const mine = (await staff.agent.get(`/api/hr/employees/${hal.id}`)).body.payslips[0];
+    expect(mine).toMatchObject({ base_cents: 28_000, hours: { regular_minutes: 22 * 60, overtime_minutes: 240 } });
+    await staff.agent.post('/api/hr/clock').send({ action: 'in' }).expect(200);
+    expect((await staff.agent.get('/api/hr/clock')).body.pay).toMatchObject({ hourly_rate_cents: 1000, overtime_percent: 150 });
+  });
+});
+
+const now = () => new Date().toISOString();

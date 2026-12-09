@@ -1355,6 +1355,14 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   ['employees', 'kiosk_pin_hash', 'TEXT'],
   ['workspaces', 'hr_timezone', "TEXT NOT NULL DEFAULT 'UTC'"],
   ['workspaces', 'hr_grace_minutes', 'INTEGER NOT NULL DEFAULT 10'],
+  // Hourly pay from attendance: how each person is paid, the workspace's overtime premium, and the hours behind a payslip.
+  ['employees', 'pay_type', "TEXT NOT NULL DEFAULT 'salary'"],
+  ['employees', 'hourly_rate_cents', 'INTEGER NOT NULL DEFAULT 0'],
+  ['workspaces', 'hr_overtime_percent', 'INTEGER NOT NULL DEFAULT 150'],
+  ['payslips', 'hourly_rate_cents', 'INTEGER'],
+  ['payslips', 'regular_minutes', 'INTEGER'],
+  ['payslips', 'overtime_minutes', 'INTEGER'],
+  ['payslips', 'overtime_percent', 'INTEGER'],
   // A forward is a copy: what the original said, who wrote it and when, frozen at the time it was forwarded.
   ['messages', 'forward_snapshot', 'TEXT'],
   // The sender's own id for a message, so a retried send after a lost response doesn't post it twice.

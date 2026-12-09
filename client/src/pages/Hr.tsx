@@ -52,6 +52,8 @@ interface Employee {
   active: boolean;
   annual_leave_days: number;
   salary_cents?: number;
+  pay_type?: 'salary' | 'hourly';
+  hourly_rate_cents?: number;
   payment_details?: string;
   emergency_contact?: string;
   notes?: string;
@@ -88,7 +90,20 @@ interface Payslip {
   deductions_cents: number;
   net_cents: number;
   note: string;
+  hours: SlipHours | null;
+  hours_changed?: boolean;
+  missed_clock_outs?: number;
 }
+interface SlipHours {
+  rate_cents: number;
+  regular_minutes: number;
+  overtime_minutes: number;
+  overtime_percent: number;
+}
+const hrs = (m: number) => `${Math.floor(m / 60)}h${m % 60 ? ` ${String(m % 60).padStart(2, '0')}m` : ''}`;
+/** "38h + 4h overtime at $10.00/h". */
+const hoursLine = (h: SlipHours, currency: string) => `${hrs(h.regular_minutes)}${h.overtime_minutes ? ` + ${hrs(h.overtime_minutes)} overtime (×${h.overtime_percent / 100})` : ''} at ${formatMoney(h.rate_cents, currency)}/h`;
+const payLabel = (e: Employee, currency: string) => (e.pay_type === 'hourly' ? (e.hourly_rate_cents ? `${formatMoney(e.hourly_rate_cents, currency)}/h` : '') : e.salary_cents ? `${formatMoney(e.salary_cents, currency, { compact: true })}/mo` : '');
 interface Run {
   id: string;
   period: string;
@@ -172,7 +187,7 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
   const [asking, setAsking] = useState(false);
   const { data: leave, reload } = useApi<Leave[]>('/hr/leave?scope=mine');
   const { me: session } = useSession();
-  const { data: detail } = useApi<{ payslips: { id: string; period: string; net_cents: number; allowances_cents: number; deductions_cents: number; base_cents: number; status: string; note: string }[] }>(me.employee ? `/hr/employees/${me.employee.id}` : null);
+  const { data: detail } = useApi<{ payslips: { id: string; period: string; net_cents: number; allowances_cents: number; deductions_cents: number; base_cents: number; status: string; note: string; hours: SlipHours | null }[] }>(me.employee ? `/hr/employees/${me.employee.id}` : null);
   useRealtime((e) => e.type === 'hr.updated' && reload());
   if (!me.employee) {
     return (
@@ -245,6 +260,7 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
               <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
                 <span className="min-w-0 flex-1 font-medium">{monthLabel(p.period)}</span>
                 <span className="text-xs text-muted-foreground">
+                  {p.hours ? `${hoursLine(p.hours, currency)} · ` : ''}
                   {formatMoney(p.base_cents, currency)} + {formatMoney(p.allowances_cents, currency)} − {formatMoney(p.deductions_cents, currency)}
                 </span>
                 <span className="font-semibold tabular-nums">{formatMoney(p.net_cents, currency)}</span>
@@ -252,7 +268,7 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
                   size="icon-xs"
                   variant="ghost"
                   aria-label={`Print payslip for ${monthLabel(p.period)}`}
-                  onClick={() => printPayslip({ workspace: session!.workspace.name, period: p.period, name: e.name, jobTitle: e.job_title, paymentDetails: e.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: p.status, currency })}
+                  onClick={() => printPayslip({ workspace: session!.workspace.name, period: p.period, name: e.name, jobTitle: e.job_title, paymentDetails: e.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: p.status, currency, hours: p.hours ? hoursLine(p.hours, currency) : undefined })}
                 >
                   <Icon name="download" />
                 </Button>
@@ -454,7 +470,8 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
   if (error) return <ErrorState error={error} retry={reload} />;
   const active = (data ?? []).filter((e) => e.active);
   const left = (data ?? []).filter((e) => !e.active);
-  const payroll = active.reduce((n, e) => n + (e.salary_cents ?? 0), 0);
+  const payroll = active.reduce((n, e) => n + (e.pay_type === 'hourly' ? 0 : (e.salary_cents ?? 0)), 0);
+  const hourlyCount = active.filter((e) => e.pay_type === 'hourly').length;
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -470,6 +487,7 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
         <p className="mr-auto text-sm text-muted-foreground">
           {active.length} {active.length === 1 ? 'person' : 'people'}
           {isAdmin && payroll > 0 && ` · ${formatMoney(payroll, currency)} a month in salaries`}
+          {isAdmin && hourlyCount > 0 && ` · ${hourlyCount} paid by the hour`}
         </p>
         {isAdmin && (
           <Button onClick={() => setAdding(true)}>
@@ -498,7 +516,7 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
                         <span className="truncate text-sm font-medium">{e.name}</span>
                         <span className="truncate text-xs text-muted-foreground">{[e.job_title, e.department].filter(Boolean).join(' · ') || TYPE_LABEL[e.employment_type]}</span>
                       </span>
-                      {isAdmin && !!e.salary_cents && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatMoney(e.salary_cents, currency, { compact: true })}/mo</span>}
+                      {isAdmin && payLabel(e, currency) && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{payLabel(e, currency)}</span>}
                     </button>
                   </li>
                 ))}
@@ -530,6 +548,8 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
     startDate: employee?.start_date ?? '',
     endDate: employee?.end_date ?? '',
     salary: centsToInput(employee?.salary_cents, true),
+    payType: employee?.pay_type ?? 'salary',
+    rate: centsToInput(employee?.hourly_rate_cents, true),
     annualLeaveDays: String(employee?.annual_leave_days ?? 21),
     paymentDetails: employee?.payment_details ?? '',
     emergencyContact: employee?.emergency_contact ?? '',
@@ -543,8 +563,9 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
   const pinOk = !f.kioskPin || /^\d{4,8}$/.test(f.kioskPin);
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
   const salary = f.salary ? parseMoney(f.salary) : 0;
+  const rate = f.rate ? parseMoney(f.rate) : 0;
   const leaveDays = Number(f.annualLeaveDays);
-  const valid = f.name.trim() && salary !== null && Number.isFinite(leaveDays) && leaveDays >= 0 && (!f.endDate || !f.startDate || f.endDate >= f.startDate) && workDays.length > 0 && f.scheduleStart && f.scheduleEnd && f.scheduleStart !== f.scheduleEnd && pinOk;
+  const valid = f.name.trim() && salary !== null && rate !== null && Number.isFinite(leaveDays) && leaveDays >= 0 && (!f.endDate || !f.startDate || f.endDate >= f.startDate) && workDays.length > 0 && f.scheduleStart && f.scheduleEnd && f.scheduleStart !== f.scheduleEnd && pinOk;
   return (
     <form
       className="flex flex-col gap-4"
@@ -563,6 +584,8 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           startDate: f.startDate || null,
           endDate: f.endDate || null,
           salaryCents: salary ?? 0,
+          payType: f.payType,
+          hourlyRateCents: rate ?? 0,
           annualLeaveDays: leaveDays,
           paymentDetails: f.paymentDetails,
           emergencyContact: f.emergencyContact,
@@ -614,9 +637,26 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
         <FormField label="Left" error={f.endDate && f.startDate && f.endDate < f.startDate ? 'Before the start date' : undefined}>
           <DatePicker value={f.endDate} onChange={(v) => set('endDate')(v ?? '')} placeholder="Still here" />
         </FormField>
-        <FormField label={`Monthly salary (${currency})`} error={salary === null ? 'Enter an amount' : undefined}>
-          <Input inputMode="decimal" value={f.salary} onChange={(e) => set('salary')(e.target.value)} placeholder="0.00" />
+        <FormField label="Paid">
+          <Segmented
+            aria-label="Paid"
+            value={f.payType}
+            onChange={(v) => setF({ ...f, payType: v })}
+            options={[
+              { value: 'salary', label: 'Monthly salary' },
+              { value: 'hourly', label: 'By the hour' },
+            ]}
+          />
         </FormField>
+        {f.payType === 'hourly' ? (
+          <FormField label={`Hourly rate (${currency})`} hint="Payroll pays the hours they clock, with overtime at the rate set in HR settings" error={rate === null ? 'Enter an amount' : undefined}>
+            <Input inputMode="decimal" value={f.rate} onChange={(e) => set('rate')(e.target.value)} placeholder="0.00" />
+          </FormField>
+        ) : (
+          <FormField label={`Monthly salary (${currency})`} error={salary === null ? 'Enter an amount' : undefined}>
+            <Input inputMode="decimal" value={f.salary} onChange={(e) => set('salary')(e.target.value)} placeholder="0.00" />
+          </FormField>
+        )}
         <FormField label="Annual leave (days a year)">
           <Input inputMode="decimal" value={f.annualLeaveDays} onChange={(e) => set('annualLeaveDays')(e.target.value)} />
         </FormField>
@@ -732,7 +772,7 @@ function EmployeePanel({ id, employees, isAdmin, currency, onClose }: { id: stri
             {field('Left', data.end_date && d(data.end_date))}
             {field('Hours', scheduleLabel({ start: data.schedule_start, end: data.schedule_end, days: data.work_days }))}
             {data.has_kiosk_pin !== undefined && field('Kiosk PIN', data.has_kiosk_pin ? 'Set' : 'Not set')}
-            {data.salary_cents !== undefined && field('Monthly salary', formatMoney(data.salary_cents, currency))}
+            {data.salary_cents !== undefined && (data.pay_type === 'hourly' ? field('Hourly rate', data.hourly_rate_cents ? `${formatMoney(data.hourly_rate_cents, currency)} an hour` : 'Not set') : field('Monthly salary', formatMoney(data.salary_cents, currency)))}
             {data.payment_details !== undefined && field('Paid to', data.payment_details)}
             {data.emergency_contact !== undefined && field('Emergency contact', data.emergency_contact)}
           </dl>
@@ -795,7 +835,7 @@ function Payroll({ currency }: { currency: string }) {
         <Button onClick={start} disabled={!/^\d{4}-\d{2}$/.test(period)}>
           <Icon name="plus" data-icon="inline-start" /> Run payroll
         </Button>
-        <p className="basis-full text-xs text-muted-foreground">Makes a payslip for everyone with a salary that month. Adjust allowances and deductions, approve it, then mark it paid — that books the total as a Salaries expense in Accounting.</p>
+        <p className="basis-full text-xs text-muted-foreground">Makes a payslip for everyone with a salary that month, and pays hourly staff for the hours they clocked. Adjust allowances and deductions, approve it, then mark it paid — that books the total as a Salaries expense in Accounting.</p>
       </div>
       {!data && <LoadingRows rows={3} />}
       {data && !data.length && <EmptyState icon="billing" title="No payroll yet">Run payroll for a month to make everyone’s payslips.</EmptyState>}
@@ -827,6 +867,12 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
   const status = async (s: 'draft' | 'approved' | 'paid', done: string) => {
     if (await act(() => api.post(`/hr/payroll/${id}/status`, { status: s }), done)) reload();
   };
+  const recalc = async () => {
+    if (await act(() => api.post(`/hr/payroll/${id}/hours`), 'Hours recalculated from attendance')) reload();
+  };
+  const hourly = data?.payslips?.filter((p) => p.hours) ?? [];
+  const stale = hourly.filter((p) => p.hours_changed);
+  const missed = hourly.filter((p) => p.missed_clock_outs);
   return (
     <SidePanel open onClose={onClose} title={data ? `Payroll · ${monthLabel(data.period)}` : 'Payroll'} eyebrow="HR" aria-label="Payroll" className="data-[side=right]:sm:max-w-2xl">
       {error && <ErrorState error={error} />}
@@ -839,6 +885,11 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
             <span className="ml-auto flex flex-wrap gap-1">
               {data.status === 'draft' && (
                 <>
+                  {hourly.length > 0 && (
+                    <Button size="sm" variant="outline" onClick={recalc}>
+                      <Icon name="refresh" data-icon="inline-start" /> Recalculate hours
+                    </Button>
+                  )}
                   <Button size="sm" onClick={() => status('approved', 'Payroll approved')}>
                     Approve
                   </Button>
@@ -872,13 +923,27 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
               )}
             </span>
           </div>
+          {data.status === 'draft' && missed.length > 0 && (
+            <Callout tone="warning" title="Missed clock-outs">
+              {missed.map((p) => p.employee.name).join(', ')} {missed.length === 1 ? 'has' : 'have'} clock-ins with no clock-out this month, so those hours aren’t paid. Fix them in{' '}
+              <a className="underline" href="/hr?tab=attendance">
+                Attendance
+              </a>
+              , then recalculate hours.
+            </Callout>
+          )}
+          {data.status === 'draft' && stale.length > 0 && !missed.length && (
+            <Callout tone="info" action={<Button size="sm" variant="outline" onClick={recalc}>Recalculate</Button>}>
+              Attendance changed for {stale.map((p) => p.employee.name).join(', ')} since these hours were taken.
+            </Callout>
+          )}
           {data.status === 'paid' && <Callout tone="success">Paid{data.paid_on ? ` on ${d(data.paid_on)}` : ''}.{data.expense_id ? ' The total is in Accounting as a Salaries expense.' : ''}</Callout>}
           <div className="overflow-x-auto" tabIndex={0} aria-label="Payslips">
             <table className="w-full min-w-[34rem] text-sm">
               <thead>
                 <tr className="border-b text-left text-xs text-muted-foreground">
                   <th className="py-2 font-medium">Person</th>
-                  <th className="py-2 text-right font-medium">Salary</th>
+                  <th className="py-2 text-right font-medium">Pay</th>
                   <th className="py-2 text-right font-medium">+ Allowances</th>
                   <th className="py-2 text-right font-medium">− Deductions</th>
                   <th className="py-2 text-right font-medium">Net</th>
@@ -892,6 +957,7 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                   <tr key={p.id} className="border-b border-dashed align-top">
                     <td className="py-2 pr-2">
                       <span className="block font-medium">{p.employee.name}</span>
+                      {p.hours && <span className="block text-xs text-muted-foreground tabular-nums">{hoursLine(p.hours, currency)}</span>}
                       <span className="block text-xs text-muted-foreground">{p.employee.payment_details || 'No payment details'}{p.note ? ` · ${p.note}` : ''}</span>
                     </td>
                     <td className="py-2 text-right tabular-nums">{formatMoney(p.base_cents, currency)}</td>
@@ -904,7 +970,7 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                           size="icon-xs"
                           variant="ghost"
                           aria-label={`Print ${p.employee.name}’s payslip`}
-                          onClick={() => printPayslip({ workspace: workspaceName, period: data.period, name: p.employee.name, jobTitle: p.employee.job_title, paymentDetails: p.employee.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: data.status, currency })}
+                          onClick={() => printPayslip({ workspace: workspaceName, period: data.period, name: p.employee.name, jobTitle: p.employee.job_title, paymentDetails: p.employee.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: data.status, currency, hours: p.hours ? hoursLine(p.hours, currency) : undefined })}
                         >
                           <Icon name="download" />
                         </Button>
@@ -951,7 +1017,7 @@ function PayslipForm({ runId, slip, currency, onDone }: { runId: string; slip: P
       }}
     >
       <div className="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-4">
-        <FormField label={`Salary (${currency})`}>
+        <FormField label={slip.hours ? `Pay for hours (${currency})` : `Salary (${currency})`} hint={slip.hours ? hoursLine(slip.hours, currency) : undefined}>
           <Input inputMode="decimal" value={base} onChange={(e) => setBase(e.target.value)} />
         </FormField>
         <FormField label="Allowances">

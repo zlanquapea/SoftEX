@@ -47,11 +47,16 @@ test('HR payroll: approve and pay, and it lands in Accounting as a Salaries expe
   // The seed leaves this month's payroll as a draft.
   await expect(panel.getByRole('button', { name: 'Approve' })).toBeVisible();
   {
-    await panel.getByRole('button', { name: /Adjust Joseph Flomo/ }).click();
-    const adjust = page.getByRole('dialog', { name: /Adjust Joseph Flomo/ });
+    // Joseph is paid by the hour: his payslip shows the hours it comes from, and recalculating takes
+    // them again from attendance (he may have clocked out since the seed made the draft).
+    await expect(panel.getByRole('row').filter({ hasText: 'Joseph Flomo' })).toContainText(/\d+h.* at \$4\.50\/h/);
+    await panel.getByRole('button', { name: 'Recalculate hours' }).click();
+    await expect(page.getByText('Hours recalculated from attendance')).toBeVisible();
+    await panel.getByRole('button', { name: /Adjust Maya Singh/ }).click();
+    const adjust = page.getByRole('dialog', { name: /Adjust Maya Singh/ });
     await adjust.getByLabel('Allowances').fill('50');
     await adjust.getByRole('button', { name: 'Save' }).click();
-    await expect(panel.getByRole('row').filter({ hasText: 'Joseph Flomo' })).toContainText('$950.00');
+    await expect(panel.getByRole('row').filter({ hasText: 'Maya Singh' })).toContainText('$3,250.00');
     await panel.getByRole('button', { name: 'Approve' }).click();
   }
   await panel.getByRole('button', { name: 'Mark as paid' }).click();
