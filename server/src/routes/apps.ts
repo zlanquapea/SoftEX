@@ -91,6 +91,16 @@ export function appsRouter(ctx: Ctx) {
       ),
       posts_to_review: await n(`SELECT COUNT(*) AS n FROM social_posts WHERE workspace_id = ? AND approver_id = ? AND status = 'review'`, auth.workspaceId, auth.userId),
       // Finances are only counted for the people who can see them.
+      // Leave waiting for you: everyone's for admins, your team's for managers.
+      leave_to_decide: isAdmin(auth)
+        ? await n("SELECT COUNT(*) AS n FROM leave_requests WHERE workspace_id = ? AND status = 'pending'", auth.workspaceId)
+        : await n(
+            `SELECT COUNT(*) AS n FROM leave_requests l JOIN employees e ON e.id = l.employee_id JOIN employees m ON m.id = e.manager_id
+              WHERE l.workspace_id = ? AND l.status = 'pending' AND m.user_id = ?`,
+            auth.workspaceId,
+            auth.userId,
+          ),
+      low_stock: await n('SELECT COUNT(*) AS n FROM products WHERE workspace_id = ? AND archived_at IS NULL AND reorder_level > 0 AND quantity <= reorder_level', auth.workspaceId),
       invoices_overdue: isAdmin(auth)
         ? await n(`SELECT COUNT(*) AS n FROM invoices WHERE workspace_id = ? AND status = 'sent' AND paid_cents < total_cents AND due_date < ?`, auth.workspaceId, t0)
         : 0,

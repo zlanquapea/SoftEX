@@ -341,6 +341,31 @@ await maya.c.post(`/social/posts/${teaser.id}/submit`, { approverId: me.user.id 
 await maya.c.post('/social/posts', { body: 'We’re hiring a product designer in Monrovia. Know someone great? Tell them about us.', accountIds: [li.id], campaign: 'Hiring', scheduledAt: postAt(5, 9) });
 await maya.c.post('/social/posts', { body: 'Behind the scenes: our team’s Friday design critique.', accountIds: [ig.id] });
 
+// HR: everyone on staff (one without a Küü account), a leave request waiting for Maya, and this month's payroll draft.
+const ledger = (name: string, userId: string | null, extra: Record<string, unknown>) => alex.post('/hr/employees', { name, userId, ...extra });
+const hrAlex = await ledger('Alex Parker', me.user.id, { jobTitle: 'Founder & CEO', department: 'Leadership', salaryCents: 450_000, startDate: day(-900) });
+const hrMaya = await ledger('Maya Singh', maya.id, { jobTitle: 'Brand Lead', department: 'Design', managerId: hrAlex.id, salaryCents: 320_000, startDate: day(-600), paymentDetails: 'Ecobank 0011-5566-77' });
+await ledger('Leo Ramos', leo.id, { jobTitle: 'Operations Manager', department: 'Operations', managerId: hrAlex.id, salaryCents: 300_000, startDate: day(-500) });
+await ledger('Jordan Wells', jordan.id, { jobTitle: 'Product Designer', department: 'Design', managerId: hrMaya.id, salaryCents: 260_000, startDate: day(-300) });
+await ledger('Nina Kaur', nina.id, { jobTitle: 'User Researcher', department: 'Research', managerId: hrMaya.id, salaryCents: 240_000, startDate: day(-200) });
+await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', employmentType: 'part_time', salaryCents: 90_000, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456' });
+const leaveStart = (() => {
+  const d = new Date(Date.now() + 21 * 86_400_000);
+  d.setUTCDate(d.getUTCDate() + ((8 - d.getUTCDay()) % 7));
+  return d.toISOString().slice(0, 10);
+})();
+await nina.c.post('/hr/leave', { kind: 'annual', startDate: leaveStart, endDate: new Date(Date.parse(`${leaveStart}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10), reason: 'Visiting family in Gbarnga' });
+await alex.post('/hr/payroll', { period: new Date().toISOString().slice(0, 7) });
+
+// Inventory: what the studio keeps in stock, a supplier, and an order on its way.
+const supply = await alex.post('/inventory/suppliers', { name: 'Monrovia Office Supply', contactName: 'Patience Doe', email: 'sales@mos.example', phone: '+231 88 600 0700' });
+const paper = await alex.post('/inventory/products', { name: 'A4 paper', sku: 'PAP-A4', unit: 'ream', category: 'Office', costCents: 450, priceCents: 0, reorderLevel: 10, quantity: 6 });
+const toner = await alex.post('/inventory/products', { name: 'Printer toner', sku: 'TON-01', unit: 'cartridge', category: 'Office', costCents: 6_500, reorderLevel: 2, quantity: 5 });
+await alex.post('/inventory/products', { name: 'Branded tote bags', sku: 'MER-TOTE', unit: 'each', category: 'Merchandise', costCents: 350, priceCents: 1_200, reorderLevel: 25, quantity: 140 });
+await alex.post('/inventory/products', { name: 'Sticker sheets', sku: 'MER-STK', unit: 'sheet', category: 'Merchandise', costCents: 40, priceCents: 150, reorderLevel: 100, quantity: 420 });
+const restock = await alex.post('/inventory/orders', { supplierId: supply.id, expectedOn: day(3), lines: [{ productId: paper.id, quantity: 40, unitCostCents: 450 }, { productId: toner.id, quantity: 3, unitCostCents: 6_500 }] });
+await alex.post(`/inventory/orders/${restock.id}/status`, { status: 'ordered' });
+
 // A guest from a client, limited to one channel.
 const client = await alex.post('/channels', { name: 'client-northwind', kind: 'private', topic: 'Shared with Northwind (external guest)', memberIds: [maya.id] });
 await addPerson('Casey Morgan', 'casey@northwind.test', 'guest', { title: 'Marketing Director, Northwind' }, { channelIds: [client.id], guestDays: 45 });

@@ -54,12 +54,14 @@ export const APPS: AppDef[] = [
   { id: 'crm', name: 'CRM', description: 'Pipeline, contacts, companies and every conversation with them', path: '/crm', icon: 'target', color: 'blue', category: 'business', keywords: 'sales deals leads customers clients pipeline', members: true },
   { id: 'accounting', name: 'Accounting', description: 'Invoices, payments, expenses and profit', path: '/accounting', icon: 'billing', color: 'green', category: 'business', keywords: 'invoices finance books money expenses profit receivables', role: 'admin' },
   { id: 'social', name: 'Social', description: 'Plan, review and schedule posts for every network', path: '/social', icon: 'megaphone', color: 'coral', category: 'business', keywords: 'social media marketing posts facebook instagram x linkedin tiktok calendar', members: true },
+  { id: 'inventory', name: 'Inventory', description: 'Stock levels, purchase orders and suppliers', path: '/inventory', icon: 'board', color: 'gold', category: 'business', keywords: 'stock products warehouse purchasing purchase orders suppliers reorder', members: true },
   { id: 'knowledge', name: 'Knowledge', description: 'Docs, wikis, policies and how-tos', path: '/knowledge', icon: 'book', color: 'green', category: 'knowledge', keywords: 'wiki docs pages' },
   { id: 'files', name: 'Files', description: 'Every file you can open, in one place', path: '/files', icon: 'files', color: 'blue', category: 'knowledge', keywords: 'documents drive uploads' },
   { id: 'boards', name: 'Whiteboards', description: 'Sketch and plan together', path: '/boards', icon: 'whiteboard', color: 'orange', category: 'knowledge', keywords: 'whiteboard canvas' },
   { id: 'decisions', name: 'Decisions', description: 'What was decided, by whom, and why', path: '/decisions', icon: 'gavel', color: 'purple', category: 'knowledge', keywords: 'decision log' },
   { id: 'dashboards', name: 'Dashboards', description: 'Charts of the work you can see', path: '/dashboards', icon: 'chart', color: 'sky', category: 'insights', keywords: 'reports charts analytics', members: true },
   { id: 'workload', name: 'Workload', description: 'Who has room this week', path: '/workload', icon: 'board', color: 'coral', category: 'insights', keywords: 'capacity resourcing', members: true },
+  { id: 'hr', name: 'HR', description: 'Leave, payslips, the people who work here, and payroll', path: '/hr', icon: 'users', color: 'lilac', category: 'people', keywords: 'human resources leave vacation holiday payroll salary employees staff', members: true },
   { id: 'directory', name: 'People', description: 'Everyone in the workspace, and its teams', path: '/directory', icon: 'users', color: 'mint', category: 'people', keywords: 'directory teams org members' },
   { id: 'settings', name: 'Settings', description: 'Your profile, notifications and devices', path: '/settings', icon: 'settings', color: 'lilac', category: 'workspace', keywords: 'profile preferences account', core: true },
   { id: 'admin', name: 'Admin', description: 'Members, security, apps and integrations', path: '/admin', icon: 'shield', color: 'purple', category: 'workspace', keywords: 'administration members security', role: 'lead' },
@@ -83,7 +85,7 @@ export function visibleApps(me: Me) {
 export const included = (app: AppDef, me: Me) => !app.feature || me.workspace.plan.features.includes(app.feature);
 
 /** Pinned apps when someone hasn't chosen their own. */
-const DEFAULT_PINS = ['chats', 'my-work', 'projects', 'activities', 'channels', 'meetings', 'crm', 'accounting', 'social', 'knowledge', 'files', 'requests', 'goals', 'dashboards', 'directory'];
+const DEFAULT_PINS = ['chats', 'my-work', 'projects', 'activities', 'channels', 'meetings', 'crm', 'accounting', 'social', 'inventory', 'hr', 'knowledge', 'files', 'requests', 'goals', 'dashboards', 'directory'];
 
 export function pinnedApps(me: Me) {
   const visible = visibleApps(me);

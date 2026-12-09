@@ -6,7 +6,7 @@ import { audit, authOf, type Ctx } from '../context.js';
 import { badRequest, forbidden, newId, notFound, now, parse, parsePatch, today } from '../util.js';
 import { requireApp } from './apps.js';
 
-export const EXPENSE_CATEGORIES = ['Rent', 'Salaries', 'Software', 'Travel', 'Meals', 'Equipment', 'Marketing', 'Utilities', 'Professional fees', 'Taxes', 'Other'];
+export const EXPENSE_CATEGORIES = ['Rent', 'Salaries', 'Inventory', 'Software', 'Travel', 'Meals', 'Equipment', 'Marketing', 'Utilities', 'Professional fees', 'Taxes', 'Other'];
 export const CURRENCIES = ['USD', 'LRD', 'EUR', 'GBP', 'NGN', 'GHS', 'KES', 'ZAR', 'XOF', 'SLE', 'CAD'];
 
 const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);

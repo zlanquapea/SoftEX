@@ -25,6 +25,8 @@ export interface AppStatus {
   deals_closing?: number;
   posts_to_review?: number;
   invoices_overdue?: number;
+  leave_to_decide?: number;
+  low_stock?: number;
 }
 
 /** Live counts for the app tiles, refreshed when something happens (at most every few seconds). */
@@ -32,7 +34,7 @@ export function useAppStatus() {
   const { data, reload } = useApi<AppStatus>('/apps/status');
   const pending = useRef<number | undefined>(undefined);
   useRealtime((e) => {
-    if (!['notification', 'message.created', 'task.updated', 'channel.updated', 'meeting.updated', 'crm.updated', 'social.updated', 'accounting.updated', 'reconnected'].includes(e.type)) return;
+    if (!['notification', 'message.created', 'task.updated', 'channel.updated', 'meeting.updated', 'crm.updated', 'social.updated', 'accounting.updated', 'hr.updated', 'inventory.updated', 'reconnected'].includes(e.type)) return;
     window.clearTimeout(pending.current);
     pending.current = window.setTimeout(reload, 1500);
   });
@@ -67,6 +69,10 @@ export function appStatus(app: AppDef, s: AppStatus | undefined): { count: numbe
       return n(s.posts_to_review ?? 0, 'post to review', 'posts to review', 'to review', 'urgent');
     case 'accounting':
       return n(s.invoices_overdue ?? 0, 'overdue invoice', 'overdue invoices', 'overdue', 'urgent');
+    case 'hr':
+      return n(s.leave_to_decide ?? 0, 'leave request to decide', 'leave requests to decide', 'to decide', 'urgent');
+    case 'inventory':
+      return n(s.low_stock ?? 0, 'product running low', 'products running low', 'running low', 'urgent');
     case 'timesheet':
       return s.timer ? { count: 0, line: 'Timer running', short: 'Timer on', tone: 'normal' } : null;
     default:

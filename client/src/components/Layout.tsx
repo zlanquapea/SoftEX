@@ -283,9 +283,9 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
     { to: '/files', icon: 'files', label: 'Files' },
     ...(me.role === 'guest' ? [] : [{ to: '/goals', icon: 'target', label: 'Goals' }, { to: '/dashboards', icon: 'chart', label: 'Dashboards' }]),
   ];
-  // CRM, Accounting and Social, for whoever may use them and while the workspace has them on.
+  // CRM, Accounting, Social, Inventory and HR, for whoever may use them and while the workspace has them on.
   const business: NavEntry[] = visibleApps(me)
-    .filter((a) => a.category === 'business')
+    .filter((a) => a.category === 'business' || a.id === 'hr')
     .map((a) => ({ to: a.path, icon: a.icon, label: a.name }));
   const explore: NavEntry[] = [
     { to: '/knowledge', icon: 'book', label: 'Knowledge' },
