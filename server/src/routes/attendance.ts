@@ -207,15 +207,12 @@ export function attendanceRouter(ctx: Ctx) {
   };
 
   /** Days in [first, last] each employee was on approved leave. */
-  const leaveDays = async (ids: string[], first: string, last: string) => {
+  // The workspace's rows for the dates are read with fixed SQL, then narrowed to these people here.
+  const leaveDays = async (workspaceId: string, ids: string[], first: string, last: string) => {
     const out = new Map<string, Set<string>>();
-    if (!ids.length) return out;
-    const rows = await db.all(
-      `SELECT employee_id, start_date, end_date FROM leave_requests WHERE status = 'approved' AND end_date >= ? AND start_date <= ? AND employee_id IN (${ids.map(() => '?').join(',')})`,
-      first,
-      last,
-      ...ids,
-    );
+    const wanted = new Set(ids);
+    if (!wanted.size) return out;
+    const rows = (await db.all("SELECT employee_id, start_date, end_date FROM leave_requests WHERE workspace_id = ? AND status = 'approved' AND end_date >= ? AND start_date <= ?", workspaceId, first, last)).filter((l) => wanted.has(l.employee_id));
     for (const l of rows) {
       const set = out.get(l.employee_id) ?? new Set<string>();
       for (const d of eachDay(l.start_date > first ? l.start_date : first, l.end_date < last ? l.end_date : last)) set.add(d);
@@ -223,10 +220,11 @@ export function attendanceRouter(ctx: Ctx) {
     }
     return out;
   };
-  const sessionsBetween = async (ids: string[], first: string, last: string) => {
+  const sessionsBetween = async (workspaceId: string, ids: string[], first: string, last: string) => {
     const out = new Map<string, Row[]>();
-    if (!ids.length) return out;
-    const rows = await db.all(`SELECT * FROM attendance WHERE work_date >= ? AND work_date <= ? AND employee_id IN (${ids.map(() => '?').join(',')}) ORDER BY clock_in`, first, last, ...ids);
+    const wanted = new Set(ids);
+    if (!wanted.size) return out;
+    const rows = (await db.all('SELECT * FROM attendance WHERE workspace_id = ? AND work_date >= ? AND work_date <= ? ORDER BY clock_in', workspaceId, first, last)).filter((x) => wanted.has(x.employee_id));
     for (const x of rows) out.set(`${x.employee_id}|${x.work_date}`, [...(out.get(`${x.employee_id}|${x.work_date}`) ?? []), x]);
     return out;
   };
@@ -234,7 +232,7 @@ export function attendanceRouter(ctx: Ctx) {
   /** Day-by-day facts and totals for each person over a range of dates. */
   const summarize = async (workspaceId: string, employees: Row[], first: string, last: string, settings: HrSettings) => {
     const ids = employees.map((e) => e.id as string);
-    const [holidays, leave, sessions] = await Promise.all([holidaysBetween(workspaceId, first, last), leaveDays(ids, first, last), sessionsBetween(ids, first, last)]);
+    const [holidays, leave, sessions] = await Promise.all([holidaysBetween(workspaceId, first, last), leaveDays(workspaceId, ids, first, last), sessionsBetween(workspaceId, ids, first, last)]);
     const days = eachDay(first, last);
     return employees.map((e) => {
       const facts = days.map((date) => dayFacts({ date, employee: e, sessions: sessions.get(`${e.id}|${date}`) ?? [], onLeave: leave.get(e.id)?.has(date) ?? false, holiday: holidays.get(date) ?? null, settings }));
@@ -266,9 +264,9 @@ export function attendanceRouter(ctx: Ctx) {
     let rows: Row[];
     if (isAdmin(auth)) rows = await db.all('SELECT * FROM employees WHERE workspace_id = ? ORDER BY department, name', auth.workspaceId);
     else {
-      const ids = await reportIds(auth);
-      if (!ids.length) throw forbidden('Only managers and admins can see the attendance register');
-      rows = await db.all(`SELECT * FROM employees WHERE workspace_id = ? AND id IN (${ids.map(() => '?').join(',')}) ORDER BY department, name`, auth.workspaceId, ...ids);
+      // The people whose manager is linked to this account.
+      rows = await db.all('SELECT e.* FROM employees e JOIN employees m ON m.id = e.manager_id WHERE e.workspace_id = ? AND m.user_id = ? ORDER BY e.department, e.name', auth.workspaceId, auth.userId);
+      if (!rows.length) throw forbidden('Only managers and admins can see the attendance register');
     }
     return rows.filter((e) => (!e.start_date || e.start_date <= day) && (!e.end_date || e.end_date >= day));
   };
@@ -402,11 +400,10 @@ export function attendanceRouter(ctx: Ctx) {
     const staff = await registerScope(auth, date);
     const rows = await summarize(auth.workspaceId, staff, date, date, settings);
     const ids = staff.map((e) => e.id as string);
-    const sessions = await sessionsBetween(ids, date, date);
+    const sessions = await sessionsBetween(auth.workspaceId, ids, date, date);
     // Clock-ins left open from earlier days, for whoever is in this register.
-    const forgotten = ids.length
-      ? await db.all(`SELECT a.*, e.name FROM attendance a JOIN employees e ON e.id = a.employee_id WHERE a.clock_out IS NULL AND a.work_date < ? AND a.employee_id IN (${ids.map(() => '?').join(',')}) ORDER BY a.clock_in`, date, ...ids)
-      : [];
+    const inRegister = new Set(ids);
+    const forgotten = (await db.all('SELECT a.*, e.name FROM attendance a JOIN employees e ON e.id = a.employee_id WHERE a.workspace_id = ? AND a.clock_out IS NULL AND a.work_date < ? ORDER BY a.clock_in', auth.workspaceId, date)).filter((a) => inRegister.has(a.employee_id));
     const people = rows.map((row) => ({ ...row, day: row.days[0], days: undefined, sessions: (sessions.get(`${row.employee.id}|${date}`) ?? []).map(serializeSession) }));
     const tally = (s: string) => people.filter((p) => p.day.status === s).length;
     res.json({
