@@ -948,6 +948,165 @@ CREATE TABLE IF NOT EXISTS saved_views (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_saved_views_user ON saved_views(user_id, workspace_id);
+
+-- ===== CRM: companies, contacts, deals and what happened with them =====
+CREATE TABLE IF NOT EXISTS crm_companies (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  website TEXT NOT NULL DEFAULT '',
+  industry TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_companies_ws ON crm_companies(workspace_id, name);
+
+CREATE TABLE IF NOT EXISTS crm_contacts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_contacts_ws ON crm_contacts(workspace_id, name);
+
+CREATE TABLE IF NOT EXISTS crm_deals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  stage TEXT NOT NULL DEFAULT 'lead',               -- lead | qualified | proposal | negotiation | won | lost
+  value_cents INTEGER NOT NULL DEFAULT 0,           -- in the workspace currency's minor unit
+  expected_close TEXT,
+  lost_reason TEXT NOT NULL DEFAULT '',
+  closed_at TEXT,
+  position REAL NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_deals_ws ON crm_deals(workspace_id, stage);
+
+CREATE TABLE IF NOT EXISTS crm_activities (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  deal_id TEXT REFERENCES crm_deals(id) ON DELETE CASCADE,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE CASCADE,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,                               -- note | call | email | meeting | stage
+  body TEXT NOT NULL DEFAULT '',
+  user_id TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_deal ON crm_activities(deal_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_contact ON crm_activities(contact_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_company ON crm_activities(company_id, created_at);
+
+-- ===== Accounting: invoices (with lines and payments), expenses =====
+CREATE TABLE IF NOT EXISTS invoices (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  number TEXT NOT NULL,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+  deal_id TEXT REFERENCES crm_deals(id) ON DELETE SET NULL,
+  customer_name TEXT NOT NULL,
+  customer_details TEXT NOT NULL DEFAULT '',
+  issue_date TEXT NOT NULL,
+  due_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',            -- draft | sent | paid | void (partly paid is derived)
+  tax_bp INTEGER NOT NULL DEFAULT 0,               -- tax rate in basis points (1250 = 12.5%)
+  notes TEXT NOT NULL DEFAULT '',
+  subtotal_cents INTEGER NOT NULL DEFAULT 0,
+  tax_cents INTEGER NOT NULL DEFAULT 0,
+  total_cents INTEGER NOT NULL DEFAULT 0,
+  paid_cents INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (workspace_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_ws ON invoices(workspace_id, issue_date);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  quantity REAL NOT NULL DEFAULT 1,
+  unit_cents INTEGER NOT NULL DEFAULT 0,
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  paid_on TEXT NOT NULL,
+  method TEXT NOT NULL DEFAULT '',
+  reference TEXT NOT NULL DEFAULT '',
+  recorded_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS expenses (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  spent_on TEXT NOT NULL,
+  vendor TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'Other',
+  description TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expenses_ws ON expenses(workspace_id, spent_on);
+
+-- ===== Social media: the accounts you post to, and posts from idea to published =====
+CREATE TABLE IF NOT EXISTS social_accounts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  network TEXT NOT NULL,                            -- facebook | instagram | x | linkedin | tiktok | youtube | whatsapp
+  handle TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS social_posts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  body TEXT NOT NULL DEFAULT '',
+  account_ids TEXT NOT NULL DEFAULT '[]',
+  campaign TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',             -- draft | review | approved | published
+  scheduled_at TEXT,
+  reminded_at TEXT,
+  published_at TEXT,
+  published_url TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
+  approver_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  file_ids TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_posts_ws ON social_posts(workspace_id, scheduled_at);
 `;
 
 /**
@@ -1019,6 +1178,9 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   // The app launcher: apps a workspace turned off, and each member's pinned apps (JSON lists of app ids).
   ['workspaces', 'disabled_apps', 'TEXT'],
   ['memberships', 'app_pins', 'TEXT'],
+  // Accounting: the workspace's currency (ISO code) and how its invoices are headed.
+  ['workspaces', 'currency', "TEXT NOT NULL DEFAULT 'USD'"],
+  ['workspaces', 'invoice_footer', "TEXT NOT NULL DEFAULT ''"],
   // Repeating tasks: the last day a repeat may fall on (null repeats until stopped), and the occurrence it followed.
   ['tasks', 'recurrence_until', 'TEXT'],
   ['tasks', 'recurs_from', 'TEXT'],

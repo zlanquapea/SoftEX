@@ -293,6 +293,54 @@ await alex.post(`/goals/${researchGoal.id}/key-results`, { title: 'Customer inte
 await alex.post('/dashboards', { name: 'Leadership overview', description: 'Open work, overdue tasks and progress across every project.' });
 await maya.c.post('/boards', { title: 'Q4 launch brainstorm', projectId: brand.id });
 
+// Business apps: a sales pipeline, the books, and a content calendar.
+const northwind = await alex.post('/crm/companies', { name: 'Northwind Traders', industry: 'Retail', website: 'https://northwind.example', phone: '+231 77 000 0101', address: 'Broad Street, Monrovia' });
+const lonestar = await alex.post('/crm/companies', { name: 'Lonestar Logistics', industry: 'Transport', address: 'Freeport of Monrovia' });
+const harbor = await alex.post('/crm/companies', { name: 'Harbor Health Clinic', industry: 'Healthcare' });
+const casey = await alex.post('/crm/contacts', { name: 'Casey Morgan', title: 'Marketing Director', email: 'casey@northwind.example', companyId: northwind.id });
+const kemah = await alex.post('/crm/contacts', { name: 'Kemah Tarr', title: 'Operations Manager', email: 'kemah@lonestar.example', phone: '+231 88 555 0142', companyId: lonestar.id });
+await alex.post('/crm/contacts', { name: 'Dr. Ama Sirleaf', title: 'Director', email: 'ama@harbor.example', companyId: harbor.id });
+const rebrand = await alex.post('/crm/deals', { title: 'Northwind brand refresh', contactId: casey.id, valueCents: 1_850_000, stage: 'proposal', expectedClose: day(9) });
+await alex.post('/crm/deals', { title: 'Fleet tracking app', contactId: kemah.id, valueCents: 4_200_000, stage: 'negotiation', expectedClose: day(4) });
+await alex.post('/crm/deals', { title: 'Patient booking site', companyId: harbor.id, valueCents: 950_000, stage: 'qualified', expectedClose: day(25) });
+await alex.post('/crm/deals', { title: 'Lonestar driver training videos', companyId: lonestar.id, valueCents: 600_000, stage: 'lead' });
+await alex.post('/crm/deals', { title: 'Northwind holiday campaign', companyId: northwind.id, valueCents: 1_200_000, stage: 'won' });
+await alex.post('/crm/activities', { dealId: rebrand.id, kind: 'meeting', body: 'Walked Casey through the moodboards. They want a second option with warmer colours.' });
+await alex.post('/crm/activities', { dealId: rebrand.id, kind: 'email', body: 'Sent the revised proposal with two design directions.' });
+
+await alex.patch('/accounting/settings', { invoiceFooter: 'Pay by bank transfer to Acme Studio, Ecobank Liberia 0011-2233-44, or Orange Money 0770 000 000.\nThank you for your business!' });
+const deposit = await alex.post('/accounting/invoices', {
+  companyId: northwind.id,
+  issueDate: day(-20),
+  dueDate: day(10),
+  taxPercent: 10,
+  notes: 'Deposit for the holiday campaign.',
+  lines: [{ description: 'Campaign concept and strategy', quantity: 1, unitCents: 400_000 }, { description: 'Social media assets (set of 12)', quantity: 12, unitCents: 25_000 }],
+});
+await alex.patch(`/accounting/invoices/${deposit.id}`, { status: 'sent' });
+await alex.post(`/accounting/invoices/${deposit.id}/payments`, { amountCents: 300_000, paidOn: day(-5), method: 'Bank transfer' });
+const late = await alex.post('/accounting/invoices', { companyId: lonestar.id, issueDate: day(-45), dueDate: day(-15), lines: [{ description: 'Discovery workshop', quantity: 2, unitCents: 150_000 }] });
+await alex.patch(`/accounting/invoices/${late.id}`, { status: 'sent' });
+const paid = await alex.post('/accounting/invoices', { companyId: harbor.id, issueDate: day(-60), dueDate: day(-30), lines: [{ description: 'Website audit', quantity: 1, unitCents: 220_000 }] });
+await alex.patch(`/accounting/invoices/${paid.id}`, { status: 'sent' });
+await alex.post(`/accounting/invoices/${paid.id}/payments`, { amountCents: 220_000, paidOn: day(-32), method: 'Orange Money' });
+for (const [d, vendor, category, cents] of [[-28, 'Landlord', 'Rent', 180_000], [-21, 'Liberia Electricity Corporation', 'Utilities', 32_000], [-14, 'Figma', 'Software', 7_500], [-6, 'Monrovia Print Shop', 'Marketing', 45_000]] as const) {
+  await alex.post('/accounting/expenses', { spentOn: day(d), vendor, category, amountCents: cents });
+}
+
+const fb = await alex.post('/social/accounts', { network: 'facebook', handle: 'Acme Studio' });
+const ig = await alex.post('/social/accounts', { network: 'instagram', handle: '@acmestudio' });
+const li = await alex.post('/social/accounts', { network: 'linkedin', handle: 'Acme Studio' });
+const postAt = (days: number, hour: number) => {
+  const d = new Date(Date.now() + days * 86_400_000);
+  d.setUTCHours(hour, 0, 0, 0);
+  return d.toISOString();
+};
+const teaser = await maya.c.post('/social/posts', { body: 'Something new is coming to Acme Studio next week 👀 #rebrand', accountIds: [ig.id, fb.id], campaign: 'Rebrand', scheduledAt: postAt(2, 10) });
+await maya.c.post(`/social/posts/${teaser.id}/submit`, { approverId: me.user.id });
+await maya.c.post('/social/posts', { body: 'We’re hiring a product designer in Monrovia. Know someone great? Tell them about us.', accountIds: [li.id], campaign: 'Hiring', scheduledAt: postAt(5, 9) });
+await maya.c.post('/social/posts', { body: 'Behind the scenes: our team’s Friday design critique.', accountIds: [ig.id] });
+
 // A guest from a client, limited to one channel.
 const client = await alex.post('/channels', { name: 'client-northwind', kind: 'private', topic: 'Shared with Northwind (external guest)', memberIds: [maya.id] });
 await addPerson('Casey Morgan', 'casey@northwind.test', 'guest', { title: 'Marketing Director, Northwind' }, { channelIds: [client.id], guestDays: 45 });

@@ -5,12 +5,14 @@ import { processCheckinPrompts } from './checkins.js';
 import { processEmailQueue, queueDigests } from './mailer.js';
 import { processWebhookQueue } from './webhooks.js';
 import { processBillingNotices } from './routes/billing.js';
+import { processSocialReminders } from './routes/social.js';
 import { applyRetention, processDeadlines, processReminders, processScheduledMessages } from './routes/productivity.js';
 
 /** Run every background job once. Used by the scheduler and by tests. */
 export async function runJobsOnce(ctx: Ctx) {
   await processScheduledMessages(ctx);
   await processReminders(ctx);
+  await processSocialReminders(ctx);
   await processEmailQueue(ctx);
   await processWebhookQueue(ctx);
   await processTranscriptions(ctx);

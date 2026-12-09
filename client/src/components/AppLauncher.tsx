@@ -22,6 +22,9 @@ export interface AppStatus {
   meetings: number;
   reviews: number;
   timer: boolean;
+  deals_closing?: number;
+  posts_to_review?: number;
+  invoices_overdue?: number;
 }
 
 /** Live counts for the app tiles, refreshed when something happens (at most every few seconds). */
@@ -29,7 +32,7 @@ export function useAppStatus() {
   const { data, reload } = useApi<AppStatus>('/apps/status');
   const pending = useRef<number | undefined>(undefined);
   useRealtime((e) => {
-    if (!['notification', 'message.created', 'task.updated', 'channel.updated', 'meeting.updated', 'reconnected'].includes(e.type)) return;
+    if (!['notification', 'message.created', 'task.updated', 'channel.updated', 'meeting.updated', 'crm.updated', 'social.updated', 'accounting.updated', 'reconnected'].includes(e.type)) return;
     window.clearTimeout(pending.current);
     pending.current = window.setTimeout(reload, 1500);
   });
@@ -58,6 +61,12 @@ export function appStatus(app: AppDef, s: AppStatus | undefined): { count: numbe
       return n(s.meetings, 'meeting in the next day', 'meetings in the next day', 'coming up');
     case 'knowledge':
       return n(s.reviews, 'page due for review', 'pages due for review', 'to review');
+    case 'crm':
+      return n(s.deals_closing ?? 0, 'deal closing this week', 'deals closing this week', 'closing soon');
+    case 'social':
+      return n(s.posts_to_review ?? 0, 'post to review', 'posts to review', 'to review', 'urgent');
+    case 'accounting':
+      return n(s.invoices_overdue ?? 0, 'overdue invoice', 'overdue invoices', 'overdue', 'urgent');
     case 'timesheet':
       return s.timer ? { count: 0, line: 'Timer running', short: 'Timer on', tone: 'normal' } : null;
     default:

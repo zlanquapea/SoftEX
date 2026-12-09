@@ -249,6 +249,7 @@ export async function mePayload(ctx: Ctx, auth: Auth) {
       legal_hold: !!workspace.legal_hold,
       ai_available: !!ctx.ai,
       disabled_apps: disabledApps(workspace),
+      currency: workspace.currency || 'USD',
       plan: (({ id, name, status, trial_ends_at, paid_through, features, member_limit, priority_support }) => ({ id, name, status, trial_ends_at, paid_through, features, member_limit, priority_support }))(
         await effectivePlan(ctx, workspace),
       ),

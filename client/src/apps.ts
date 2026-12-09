@@ -4,7 +4,7 @@ import type { Feature, Me } from './api';
  * Every app in Küü, the way the launcher shows them. Ids are stored on the server (pinned apps, apps a workspace
  * turned off), so never rename one.
  */
-export type AppCategory = 'communicate' | 'work' | 'knowledge' | 'insights' | 'people' | 'workspace';
+export type AppCategory = 'communicate' | 'work' | 'business' | 'knowledge' | 'insights' | 'people' | 'workspace';
 
 export interface AppDef {
   id: string;
@@ -33,6 +33,7 @@ export interface AppDef {
 export const CATEGORIES: { id: AppCategory; label: string }[] = [
   { id: 'communicate', label: 'Communicate' },
   { id: 'work', label: 'Plan & deliver' },
+  { id: 'business', label: 'Business' },
   { id: 'knowledge', label: 'Knowledge' },
   { id: 'insights', label: 'Insights' },
   { id: 'people', label: 'People' },
@@ -50,6 +51,9 @@ export const APPS: AppDef[] = [
   { id: 'requests', name: 'Approvals', description: 'Requests to approve, and what you asked for', path: '/requests', icon: 'inboxCheck', color: 'mint', category: 'work', keywords: 'requests purchase leave expense' },
   { id: 'timesheet', name: 'Timesheet', description: 'Time tracked on tasks this week', path: '/timesheet', icon: 'calendar', color: 'lilac', category: 'work', keywords: 'time tracking hours' },
   { id: 'later', name: 'Later', description: 'Reminders and scheduled messages', path: '/later', icon: 'clock', color: 'gold', category: 'work', keywords: 'reminders snooze scheduled' },
+  { id: 'crm', name: 'CRM', description: 'Pipeline, contacts, companies and every conversation with them', path: '/crm', icon: 'target', color: 'blue', category: 'business', keywords: 'sales deals leads customers clients pipeline', members: true },
+  { id: 'accounting', name: 'Accounting', description: 'Invoices, payments, expenses and profit', path: '/accounting', icon: 'billing', color: 'green', category: 'business', keywords: 'invoices finance books money expenses profit receivables', role: 'admin' },
+  { id: 'social', name: 'Social', description: 'Plan, review and schedule posts for every network', path: '/social', icon: 'megaphone', color: 'coral', category: 'business', keywords: 'social media marketing posts facebook instagram x linkedin tiktok calendar', members: true },
   { id: 'knowledge', name: 'Knowledge', description: 'Docs, wikis, policies and how-tos', path: '/knowledge', icon: 'book', color: 'green', category: 'knowledge', keywords: 'wiki docs pages' },
   { id: 'files', name: 'Files', description: 'Every file you can open, in one place', path: '/files', icon: 'files', color: 'blue', category: 'knowledge', keywords: 'documents drive uploads' },
   { id: 'boards', name: 'Whiteboards', description: 'Sketch and plan together', path: '/boards', icon: 'whiteboard', color: 'orange', category: 'knowledge', keywords: 'whiteboard canvas' },
@@ -79,7 +83,7 @@ export function visibleApps(me: Me) {
 export const included = (app: AppDef, me: Me) => !app.feature || me.workspace.plan.features.includes(app.feature);
 
 /** Pinned apps when someone hasn't chosen their own. */
-const DEFAULT_PINS = ['chats', 'my-work', 'projects', 'activities', 'channels', 'meetings', 'knowledge', 'files', 'requests', 'goals', 'dashboards', 'directory'];
+const DEFAULT_PINS = ['chats', 'my-work', 'projects', 'activities', 'channels', 'meetings', 'crm', 'accounting', 'social', 'knowledge', 'files', 'requests', 'goals', 'dashboards', 'directory'];
 
 export function pinnedApps(me: Me) {
   const visible = visibleApps(me);

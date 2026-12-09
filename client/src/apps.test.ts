@@ -23,6 +23,11 @@ describe('app catalogue', () => {
     expect(ids(visibleApps(me('admin')))).toContain('billing');
     // Billing is for hosted workspaces only.
     expect(ids(visibleApps(me('owner', { mode: 'self_hosted' })))).not.toContain('billing');
+    // Accounting is for admins; CRM and Social for members, not guests.
+    expect(ids(visibleApps(me('member')))).toContain('crm');
+    expect(ids(visibleApps(me('member')))).not.toContain('accounting');
+    expect(ids(visibleApps(me('admin')))).toContain('accounting');
+    expect(ids(visibleApps(me('guest')))).not.toContain('social');
     const guest = ids(visibleApps(me('guest')));
     expect(guest).not.toContain('goals');
     expect(guest).not.toContain('dashboards');
@@ -51,6 +56,7 @@ describe('app catalogue', () => {
   it('searches by name first, then by what the app is for', () => {
     expect(ids(searchApps(APPS, 'ch')).slice(0, 2)).toEqual(['chats', 'channels']);
     expect(ids(searchApps(APPS, 'okr'))).toEqual(['goals']);
-    expect(ids(searchApps(APPS, 'expense'))).toEqual(['requests']);
+    expect(ids(searchApps(APPS, 'expense'))).toEqual(['requests', 'accounting']);
+    expect(ids(searchApps(APPS, 'sales'))).toEqual(['crm']);
   });
 });

@@ -128,6 +128,8 @@ export interface Me {
     legal_hold: boolean;
     /** Apps this workspace turned off (hidden from navigation for everyone). */
     disabled_apps?: string[];
+    /** The workspace's currency for money in CRM and accounting (ISO code). */
+    currency?: string;
     plan: PlanInfo;
   };
   mode: 'self_hosted' | 'saas';

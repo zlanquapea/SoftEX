@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { requireRole } from '../access.js';
+import { isAdmin, isGuest, requireRole, type Auth } from '../access.js';
 import { audit, authOf, type Ctx } from '../context.js';
-import { badRequest, parse, parseJson, today } from '../util.js';
+import { badRequest, forbidden, parse, parseJson, today } from '../util.js';
 
 /**
  * Küü's apps: the launcher everyone lands on, pinned apps per person, and which apps a workspace uses.
@@ -17,6 +17,16 @@ const AppList = z.array(AppId).max(40).transform((ids) => [...new Set(ids)]);
 /** A workspace's turned-off apps, and a member's pinned apps (null: the default set). */
 export const disabledApps = (workspace: { disabled_apps?: string | null }) => parseJson<string[]>(workspace.disabled_apps ?? null, []);
 export const appPins = (membership: { app_pins?: string | null }) => (membership.app_pins ? parseJson<string[] | null>(membership.app_pins, null) : null);
+
+/**
+ * Business apps (CRM, accounting, social) are for members, and switched off for everyone when the workspace
+ * turns them off: unlike the other apps, their data isn't reachable some other way.
+ */
+export async function requireApp(ctx: Ctx, auth: Auth, id: string, name: string) {
+  if (isGuest(auth)) throw forbidden(`${name} isn’t available to guests`);
+  const ws = await ctx.db.get('SELECT disabled_apps FROM workspaces WHERE id = ?', auth.workspaceId);
+  if (ws && disabledApps(ws).includes(id)) throw forbidden(`${name} is turned off for this workspace. An admin can turn it on under Admin → Apps.`);
+}
 
 export function appsRouter(ctx: Ctx) {
   const r = Router();
@@ -71,6 +81,19 @@ export function appsRouter(ctx: Ctx) {
         t0,
       ),
       timer: (await n(`SELECT COUNT(*) AS n FROM time_entries WHERE user_id = ? AND workspace_id = ? AND ended_at IS NULL`, auth.userId, auth.workspaceId)) > 0,
+      // Your open deals expected to close within a week (or already past their date).
+      deals_closing: await n(
+        `SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND owner_id = ? AND stage IN ('lead','qualified','proposal','negotiation')
+            AND expected_close IS NOT NULL AND expected_close <= ?`,
+        auth.workspaceId,
+        auth.userId,
+        new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10),
+      ),
+      posts_to_review: await n(`SELECT COUNT(*) AS n FROM social_posts WHERE workspace_id = ? AND approver_id = ? AND status = 'review'`, auth.workspaceId, auth.userId),
+      // Finances are only counted for the people who can see them.
+      invoices_overdue: isAdmin(auth)
+        ? await n(`SELECT COUNT(*) AS n FROM invoices WHERE workspace_id = ? AND status = 'sent' AND paid_cents < total_cents AND due_date < ?`, auth.workspaceId, t0)
+        : 0,
     });
   });
 

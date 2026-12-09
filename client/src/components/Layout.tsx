@@ -11,7 +11,7 @@ import { SearchDialog } from './SearchDialog';
 import { QuickCreate } from './QuickCreate';
 import { TaskDrawer } from './TaskDrawer';
 import { AppSwitcher, useTrackRecentApp } from './AppLauncher';
-import { appForPath } from '../apps';
+import { appForPath, visibleApps } from '../apps';
 import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, Loading, notify, StatusDot, useToast } from '@/components/kit';
 import { dueChipLabel } from '../quickAdd';
 import { AccountBanners } from './Plan';
@@ -283,6 +283,10 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
     { to: '/files', icon: 'files', label: 'Files' },
     ...(me.role === 'guest' ? [] : [{ to: '/goals', icon: 'target', label: 'Goals' }, { to: '/dashboards', icon: 'chart', label: 'Dashboards' }]),
   ];
+  // CRM, Accounting and Social, for whoever may use them and while the workspace has them on.
+  const business: NavEntry[] = visibleApps(me)
+    .filter((a) => a.category === 'business')
+    .map((a) => ({ to: a.path, icon: a.icon, label: a.name }));
   const explore: NavEntry[] = [
     { to: '/knowledge', icon: 'book', label: 'Knowledge' },
     { to: '/boards', icon: 'whiteboard', label: 'Whiteboards' },
@@ -467,6 +471,21 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
             </SidebarGroup>
           )}
           <FavoritesNav />
+          {business.length > 0 && (
+            <>
+              <SidebarSeparator />
+              <SidebarGroup>
+                <SidebarGroupLabel>Business</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarMenu>
+                    {business.map((n) => (
+                      <SidebarMenuItem key={n.to}>{navItem(n)}</SidebarMenuItem>
+                    ))}
+                  </SidebarMenu>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            </>
+          )}
           <SidebarSeparator />
           <SidebarGroup>
             <SidebarGroupLabel>Explore</SidebarGroupLabel>

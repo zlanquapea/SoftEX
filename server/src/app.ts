@@ -36,6 +36,9 @@ import { authRouter, authenticate, meRouter, requireAuth, tokenFrom } from './ro
 import { channelsRouter } from './routes/channels.js';
 import { homeRouter } from './routes/home.js';
 import { appsRouter } from './routes/apps.js';
+import { crmRouter } from './routes/crm.js';
+import { accountingRouter } from './routes/accounting.js';
+import { socialRouter } from './routes/social.js';
 import { knowledgeRouter } from './routes/knowledge.js';
 import { calendarFeedRouter, meetingsRouter } from './routes/meetings.js';
 import { projectsRouter } from './routes/projects.js';
@@ -229,6 +232,9 @@ export function createApp(options: AppOptions = {}): SoftexApp {
   api.use(recordingsRouter(ctx));
   api.use(homeRouter(ctx));
   api.use(appsRouter(ctx));
+  api.use(crmRouter(ctx));
+  api.use(accountingRouter(ctx));
+  api.use(socialRouter(ctx));
   api.use(channelsRouter(ctx));
   api.use(projectsRouter(ctx));
   api.use(tasksRouter(ctx));

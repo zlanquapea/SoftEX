@@ -31,6 +31,9 @@ const ProjectDetail = lazyPage(() => import('./pages/Projects'), 'ProjectDetail'
 const Projects = lazyPage(() => import('./pages/Projects'), 'Projects');
 const Later = lazyPage(() => import('./pages/Planning'), 'Later');
 const Apps = lazyPage(() => import('./pages/Apps'), 'Apps');
+const Crm = lazyPage(() => import('./pages/Crm'), 'Crm');
+const Accounting = lazyPage(() => import('./pages/Accounting'), 'Accounting');
+const Social = lazyPage(() => import('./pages/Social'), 'Social');
 const Workload = lazyPage(() => import('./pages/Planning'), 'Workload');
 const Requests = lazyPage(() => import('./pages/Requests'), 'Requests');
 const Pricing = lazyPage(() => import('./pages/Pricing'), 'Pricing');
@@ -93,6 +96,9 @@ const TITLES: [RegExp, string][] = [
   [/^\/workload/, 'Workload'],
   [/^\/later/, 'Later'],
   [/^\/apps/, 'Apps'],
+  [/^\/crm/, 'CRM'],
+  [/^\/accounting/, 'Accounting'],
+  [/^\/social/, 'Social'],
   [/^\/pricing/, 'Pricing'],
   [/^\/operator/, 'Operator console'],
   [/^\/settings/, 'Settings'],
@@ -200,6 +206,9 @@ export function App() {
         <Route path="/workload" element={<Workload />} />
         <Route path="/later" element={<Later />} />
         <Route path="/apps" element={<Apps />} />
+        <Route path="/crm" element={<Crm />} />
+        <Route path="/accounting" element={<Accounting />} />
+        <Route path="/social" element={<Social />} />
         <Route path="/pricing" element={<Pricing />} />
         <Route path="/operator" element={<Operator />} />
         <Route path="/settings" element={<Settings />} />
