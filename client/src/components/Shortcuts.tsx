@@ -26,6 +26,7 @@ const SECTIONS: { title: string; keys: [string[], string][] }[] = [
       [[MOD, 'K'], 'Search, jump to anything, or run a command'],
       [['/'], 'Search'],
       [['C'], 'Create a task'],
+      [['Alt', 'A'], 'Open the app switcher'],
       [['?'], 'Show these shortcuts'],
     ],
   },

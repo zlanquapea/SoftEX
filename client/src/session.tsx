@@ -84,6 +84,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     realtime.start();
     reloadPeople();
     const off = realtime.subscribe((e) => {
+      // An admin changed workspace settings (such as which apps it uses): pick them up.
+      if (e.type === 'workspace.updated') return void refresh();
       // Lost the connection: nobody can be shown as online until it's back.
       if (e.type === 'presence' && e.userId === null) return setPeople((ps) => ps.map((p) => ({ ...p, online: false })));
       if (e.type === 'user.updated' || e.type === 'presence') {
@@ -94,7 +96,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       off();
       realtime.stop();
     };
-  }, [workspaceId, reloadPeople]);
+  }, [workspaceId, reloadPeople, refresh]);
 
   const logout = useCallback(async () => {
     invalidateRefreshes();

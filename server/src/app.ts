@@ -35,6 +35,7 @@ import { boardsRouter } from './routes/boards.js';
 import { authRouter, authenticate, meRouter, requireAuth, tokenFrom } from './routes/auth.js';
 import { channelsRouter } from './routes/channels.js';
 import { homeRouter } from './routes/home.js';
+import { appsRouter } from './routes/apps.js';
 import { knowledgeRouter } from './routes/knowledge.js';
 import { calendarFeedRouter, meetingsRouter } from './routes/meetings.js';
 import { projectsRouter } from './routes/projects.js';
@@ -227,6 +228,7 @@ export function createApp(options: AppOptions = {}): SoftexApp {
   api.use(boardsRouter(ctx));
   api.use(recordingsRouter(ctx));
   api.use(homeRouter(ctx));
+  api.use(appsRouter(ctx));
   api.use(channelsRouter(ctx));
   api.use(projectsRouter(ctx));
   api.use(tasksRouter(ctx));

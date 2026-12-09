@@ -1,6 +1,8 @@
 import {
   ArrowRight,
   Bell,
+  CreditCard,
+  LayoutGrid,
   BellOff,
   BookOpen,
   Bookmark,
@@ -192,6 +194,8 @@ export const ICONS = {
   away: Plane,
   repeat: Repeat,
   bellOff: BellOff,
+  apps: LayoutGrid,
+  billing: CreditCard,
 } satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof ICONS;

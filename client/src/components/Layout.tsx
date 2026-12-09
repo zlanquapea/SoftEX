@@ -10,6 +10,8 @@ import { Icon } from './Icon';
 import { SearchDialog } from './SearchDialog';
 import { QuickCreate } from './QuickCreate';
 import { TaskDrawer } from './TaskDrawer';
+import { AppSwitcher, useTrackRecentApp } from './AppLauncher';
+import { appForPath } from '../apps';
 import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, Loading, notify, StatusDot, useToast } from '@/components/kit';
 import { dueChipLabel } from '../quickAdd';
 import { AccountBanners } from './Plan';
@@ -146,6 +148,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
 
   const { setOpenMobile } = sidebar;
   useEffect(() => setOpenMobile(false), [location.pathname, setOpenMobile]);
+  useTrackRecentApp();
 
   // "See plans" on a plan-limit message: admins go to billing, everyone else to the plan comparison.
   useEffect(() => {
@@ -263,8 +266,15 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
     navigate('/');
   };
 
+  // Apps the workspace turned off stay out of the sidebar (the pages themselves still open from a link).
+  const off = new Set(me.workspace.disabled_apps ?? []);
+  const shown = (n: NavEntry) => {
+    const app = n.to === '/' ? null : appForPath(n.to);
+    return !app || app.core || !off.has(app.id);
+  };
   const nav: NavEntry[] = [
     { to: '/', icon: 'home', label: 'Home', end: true },
+    { to: '/apps', icon: 'apps', label: 'All apps', end: true },
     { to: '/chats', icon: 'chat', label: 'Chats', badge: chatUnread },
     { to: '/activities', icon: 'inbox', label: 'Activities', badge: counts?.unread },
     { to: '/channels', icon: 'hash', label: 'Channels', badge: channelUnread },
@@ -390,7 +400,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
             <SidebarGroupLabel>Workspace</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {nav.map((n) => (
+                {nav.filter(shown).map((n) => (
                   <SidebarMenuItem key={n.to}>
                     {navItem(n)}
                     {n.badge ? (
@@ -462,7 +472,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
             <SidebarGroupLabel>Explore</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {explore.map((n) => (
+                {explore.filter(shown).map((n) => (
                   <SidebarMenuItem key={n.to}>{navItem(n)}</SidebarMenuItem>
                 ))}
               </SidebarMenu>
@@ -571,6 +581,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
             <Button size="sm" className="max-md:hidden" onClick={() => setCreate({ open: true })}>
               <Icon name="plus" data-icon="inline-start" /> Create
             </Button>
+            <AppSwitcher />
             <Hint label="Help">
               <Link to="/help" aria-label="Help" className={buttonVariants({ variant: 'ghost', size: 'icon', className: 'max-md:hidden' })}>
                 <Icon name="help" />

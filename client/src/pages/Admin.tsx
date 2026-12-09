@@ -38,6 +38,7 @@ import { Kbd } from '@/components/ui/kbd';
 import { Separator } from '@/components/ui/separator';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
+import { WorkspaceApps } from '../components/WorkspaceApps';
 import { dateTime, ROLE_LABEL, timeAgo } from '../format';
 import { useApi } from '../hooks';
 import { usePeople, useSession } from '../session';
@@ -48,7 +49,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 
-type Tab = 'members' | 'invitations' | 'teams' | 'onboarding' | 'settings' | 'sso' | 'integrations' | 'email' | 'audit' | 'insights' | 'provisioning' | 'billing';
+type Tab = 'apps' | 'members' | 'invitations' | 'teams' | 'onboarding' | 'settings' | 'sso' | 'integrations' | 'email' | 'audit' | 'insights' | 'provisioning' | 'billing';
 
 export function Admin() {
   const { can, me } = useSession();
@@ -63,6 +64,7 @@ export function Admin() {
         { id: 'teams', label: 'Teams', icon: 'users', hint: 'Groups of people and what they share', group: 'People' },
         { id: 'onboarding', label: 'Onboarding', icon: 'check', hint: 'What new members are asked to do', group: 'People' },
         { id: 'settings', label: 'Workspace', icon: 'settings', hint: 'Name, policies, retention', group: 'Workspace' },
+        { id: 'apps', label: 'Apps', icon: 'apps', hint: 'Which apps your workspace uses', group: 'Workspace' },
         ...(me?.mode === 'saas' ? [{ id: 'billing' as Tab, label: 'Billing', icon: 'chart', hint: 'Plan and payments', group: 'Workspace' }] : []),
         { id: 'insights', label: 'Insights', icon: 'chart', hint: 'How the workspace is used', group: 'Workspace' },
         { id: 'sso', label: 'Single sign-on', icon: 'shield', hint: 'Sign in with your identity provider', group: 'Security & access' },
@@ -91,6 +93,7 @@ export function Admin() {
       {tab === 'teams' && <Teams />}
       {tab === 'onboarding' && isAdmin && <OnboardingAdmin />}
       {tab === 'settings' && isAdmin && <WorkspaceSettings />}
+      {tab === 'apps' && isAdmin && <WorkspaceApps />}
       {tab === 'sso' && isAdmin && (has('sso') || me?.workspace.sso_enabled ? <SsoSettings /> : <UpgradeNotice feature="sso" />)}
       {tab === 'integrations' && isAdmin && (has('api') ? <Webhooks /> : <UpgradeNotice feature="api" />)}
       {tab === 'email' && isAdmin && <EmailOutbox />}

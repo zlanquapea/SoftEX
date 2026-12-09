@@ -1016,6 +1016,9 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   ['tasks', 'team_id', 'TEXT REFERENCES teams(id) ON DELETE SET NULL'],
   ['files', 'team_id', 'TEXT REFERENCES teams(id) ON DELETE SET NULL'],
   ['messages', 'forwarded_from', 'TEXT'],
+  // The app launcher: apps a workspace turned off, and each member's pinned apps (JSON lists of app ids).
+  ['workspaces', 'disabled_apps', 'TEXT'],
+  ['memberships', 'app_pins', 'TEXT'],
   // Repeating tasks: the last day a repeat may fall on (null repeats until stopped), and the occurrence it followed.
   ['tasks', 'recurrence_until', 'TEXT'],
   ['tasks', 'recurs_from', 'TEXT'],
