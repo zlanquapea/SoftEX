@@ -1340,17 +1340,27 @@ abstract class BaseDatabase implements Database {
   }
 
   insert(table: string, values: Row) {
+    if (!IDENTIFIER.test(table)) throw new Error('Not a table name');
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
-    const cols = entries.map(([k]) => identifier(k)).join(', ');
+    const cols: string[] = [];
+    for (const [k] of entries) {
+      if (!IDENTIFIER.test(k)) throw new Error('Not a column name');
+      cols.push(k);
+    }
     const marks = entries.map(() => '?').join(', ');
-    return this.run(`INSERT INTO ${identifier(table)} (${cols}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
+    return this.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
   }
 
   async update(table: string, id: string, values: Row) {
+    if (!IDENTIFIER.test(table)) throw new Error('Not a table name');
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
     if (!entries.length) return;
-    const set = entries.map(([k]) => `${identifier(k)} = ?`).join(', ');
-    await this.run(`UPDATE ${identifier(table)} SET ${set} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
+    const set: string[] = [];
+    for (const [k] of entries) {
+      if (!IDENTIFIER.test(k)) throw new Error('Not a column name');
+      set.push(`${k} = ?`);
+    }
+    await this.run(`UPDATE ${table} SET ${set.join(', ')} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
   }
 }
 
