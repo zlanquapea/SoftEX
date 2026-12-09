@@ -19,7 +19,7 @@ import type { Database, Row } from '../db.js';
 import { authOf, notify, recordActivity, userSummary, type Ctx } from '../context.js';
 import { emitEvent } from '../webhooks.js';
 import { runAutomations } from '../automations.js';
-import { badRequest, forbidden, friendlyDate, likePattern, newId, notFound, now, parse, parseJson, today, filterAsync } from '../util.js';
+import { badRequest, forbidden, friendlyDate, likePattern, newId, notFound, now, parse, parseJson, today, filterAsync, plainMentions } from '../util.js';
 import { parseCsv, parseLooseDate } from '../csv.js';
 import { hasFeature, requireFeature } from '../plans.js';
 import { taskExtras } from './work.js';
@@ -683,7 +683,7 @@ export function tasksRouter(ctx: Ctx) {
         /* keep the note */
       }
     }
-    const plain = text.replace(/@\[([^\]]+)\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1');
+    const plain = plainMentions(text);
     const input = parse(TaskInput, {
       ...req.body,
       title: body.title ?? (plain.split('\n')[0].slice(0, 200) || 'Follow up'),

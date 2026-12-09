@@ -299,7 +299,16 @@ export function crmRouter(ctx: Ctx) {
     const c = (await load('crm_companies', auth, req.params.id, 'Company'))!;
     const body = parsePatch(CompanyInput.partial(), req.body);
     if (body.ownerId !== undefined) await checkOwner(auth, body.ownerId);
-    await db.update('crm_companies', c.id, { ...snake(body), updated_at: now() });
+    await db.update('crm_companies', c.id, {
+      name: body.name,
+      website: body.website,
+      industry: body.industry,
+      phone: body.phone,
+      address: body.address,
+      notes: body.notes,
+      owner_id: body.ownerId,
+      updated_at: now(),
+    });
     await changed(auth);
     res.json(pickCompany((await db.get('SELECT * FROM crm_companies WHERE id = ?', c.id))!));
   });
@@ -378,7 +387,16 @@ export function crmRouter(ctx: Ctx) {
     const body = parsePatch(ContactInput.partial(), req.body);
     if (body.companyId) await load('crm_companies', auth, body.companyId, 'Company');
     if (body.ownerId !== undefined) await checkOwner(auth, body.ownerId);
-    await db.update('crm_contacts', c.id, { ...snake(body), updated_at: now() });
+    await db.update('crm_contacts', c.id, {
+      name: body.name,
+      email: body.email,
+      phone: body.phone,
+      title: body.title,
+      notes: body.notes,
+      company_id: body.companyId,
+      owner_id: body.ownerId,
+      updated_at: now(),
+    });
     await changed(auth);
     res.json(pickContact((await db.get('SELECT * FROM crm_contacts WHERE id = ?', c.id))!));
   });
@@ -455,7 +473,3 @@ const pickContact = (c: Row) => ({
   created_at: c.created_at,
   updated_at: c.updated_at,
 });
-/** API field names (ownerId, companyId) to columns; undefined leaves a column as it is. */
-function snake(body: Record<string, unknown>) {
-  return Object.fromEntries(Object.entries(body).map(([k, v]) => [k.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`), v]));
-}

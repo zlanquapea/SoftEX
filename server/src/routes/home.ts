@@ -17,7 +17,7 @@ import {
 } from '../access.js';
 import { authOf, notificationGroup, notify, readNotificationGroup, recordActivity, type Ctx } from '../context.js';
 import { isSaas } from '../plans.js';
-import { forbidden, likePattern, notFound, newId, now, parse, parseJson, today, filterAsync } from '../util.js';
+import { forbidden, likePattern, notFound, newId, now, parse, parseJson, today, filterAsync, plainMentions } from '../util.js';
 import { serializeTasks } from './tasks.js';
 
 export function homeRouter(ctx: Ctx) {
@@ -440,7 +440,7 @@ export function homeRouter(ctx: Ctx) {
 
   /** A piece of text around the first match, so a result shows why it matched. */
   const snippetOf = (text: string, needle: string) => {
-    const plain = text.replace(/@\[([^\]]+)\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1').replace(/\s+/g, ' ').trim();
+    const plain = plainMentions(text).replace(/\s+/g, ' ').trim();
     const at = needle ? plain.toLowerCase().indexOf(needle.toLowerCase()) : -1;
     if (at < 0) return plain.slice(0, 180);
     const start = Math.max(0, at - 60);
