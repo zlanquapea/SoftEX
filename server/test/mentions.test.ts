@@ -13,3 +13,11 @@ describe('plainMentions', () => {
     expect(Date.now() - start).toBeLessThan(500);
   });
 });
+
+describe('database names', () => {
+  it('only plain identifiers can be used as table and column names', async () => {
+    const { identifier } = await import('../src/db.js');
+    expect(identifier('crm_deals')).toBe('crm_deals');
+    for (const bad of ['name = 1; DROP TABLE users', 'Name', '1abc', 'a-b', '"x"', '']) expect(() => identifier(bad)).toThrow();
+  });
+});

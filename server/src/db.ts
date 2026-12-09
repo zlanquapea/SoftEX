@@ -1237,6 +1237,16 @@ export const DATA_MIGRATIONS = [
   'CREATE INDEX IF NOT EXISTS idx_messages_forwarded ON messages(forwarded_from) WHERE forwarded_from IS NOT NULL',
 ];
 
+/**
+ * A table or column name for insert() and update(), which build SQL from their argument's keys. Values always go
+ * in as parameters; names must be plain lowercase identifiers, so a key that came from a request can never become SQL.
+ */
+const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
+export function identifier(name: string) {
+  if (!IDENTIFIER.test(name)) throw new Error(`Not a column or table name: ${JSON.stringify(name).slice(0, 80)}`);
+  return name;
+}
+
 export type Row = Record<string, any>;
 export type SqlValue = string | number | bigint | boolean | null | Uint8Array | Record<string, unknown> | unknown[];
 
@@ -1331,16 +1341,16 @@ abstract class BaseDatabase implements Database {
 
   insert(table: string, values: Row) {
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
-    const cols = entries.map(([k]) => k).join(', ');
+    const cols = entries.map(([k]) => identifier(k)).join(', ');
     const marks = entries.map(() => '?').join(', ');
-    return this.run(`INSERT INTO ${table} (${cols}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
+    return this.run(`INSERT INTO ${identifier(table)} (${cols}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
   }
 
   async update(table: string, id: string, values: Row) {
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
     if (!entries.length) return;
-    const set = entries.map(([k]) => `${k} = ?`).join(', ');
-    await this.run(`UPDATE ${table} SET ${set} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
+    const set = entries.map(([k]) => `${identifier(k)} = ?`).join(', ');
+    await this.run(`UPDATE ${identifier(table)} SET ${set} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
   }
 }
 
