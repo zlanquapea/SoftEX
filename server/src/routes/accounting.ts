@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { csvCell } from '../csv.js';
 import { canViewFile, isAdmin, type Auth } from '../access.js';
 import type { Row } from '../db.js';
 import { audit, authOf, type Ctx } from '../context.js';
@@ -42,12 +43,6 @@ export function invoiceState(inv: { status: string; due_date: string; total_cent
 }
 
 const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-const csvCell = (v: unknown) => {
-  const s = String(v ?? '');
-  // Keep spreadsheets from treating a cell as a formula.
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
-  return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-};
 
 /**
  * Accounting for a small business: invoices and payments, expenses, and the reports that come from them. Finances

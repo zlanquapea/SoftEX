@@ -35,6 +35,7 @@ const Crm = lazyPage(() => import('./pages/Crm'), 'Crm');
 const Accounting = lazyPage(() => import('./pages/Accounting'), 'Accounting');
 const Social = lazyPage(() => import('./pages/Social'), 'Social');
 const Hr = lazyPage(() => import('./pages/Hr'), 'Hr');
+const HrKiosk = lazyPage(() => import('./pages/HrKiosk'), 'HrKiosk');
 const Inventory = lazyPage(() => import('./pages/Inventory'), 'Inventory');
 const Workload = lazyPage(() => import('./pages/Planning'), 'Workload');
 const Requests = lazyPage(() => import('./pages/Requests'), 'Requests');
@@ -173,6 +174,14 @@ export function App() {
     );
   }
   if (me.mfa_setup_required) return <MfaSetup required />;
+  // The HR kiosk fills the screen of a shared device, without the app around it.
+  if (location.pathname === '/hr/kiosk') {
+    return (
+      <Suspense fallback={<Loading />}>
+        <HrKiosk />
+      </Suspense>
+    );
+  }
 
   return (
     <Layout>

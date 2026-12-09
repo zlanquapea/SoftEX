@@ -6,8 +6,10 @@ import { Icon } from '../components/Icon';
 import { useApi, useRealtime } from '../hooks';
 import { centsToInput, formatMoney, parseMoney } from '../money';
 import { usePeople, useSession } from '../session';
+import { Attendance, ClockCard, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
 import {
   Callout,
+  CheckboxField,
   DatePicker,
   EmptyState,
   ErrorState,
@@ -17,11 +19,14 @@ import {
   Modal,
   Page,
   PageHeader,
+  PasswordInput,
+  Segmented,
   Select,
   SidePanel,
   StatCard,
   StatGrid,
   TabBar,
+  TimePicker,
   useAction,
   useConfirm,
 } from '@/components/kit';
@@ -50,6 +55,10 @@ interface Employee {
   payment_details?: string;
   emergency_contact?: string;
   notes?: string;
+  schedule_start: string;
+  schedule_end: string;
+  work_days: number[];
+  has_kiosk_pin?: boolean;
 }
 interface Balance {
   year: number;
@@ -118,7 +127,7 @@ const d = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString(undefi
 const range = (a: string, b: string) => (a === b ? d(a) : `${new Date(`${a}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} – ${d(b)}`);
 const monthLabel = (period: string) => new Date(`${period}-01T00:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
 
-type Tab = 'me' | 'team' | 'away' | 'people' | 'payroll';
+type Tab = 'me' | 'attendance' | 'team' | 'away' | 'people' | 'payroll' | 'settings';
 
 /** HR: your leave and payslips, your team's leave, who's away, the people who work here, and payroll. */
 export function Hr() {
@@ -130,20 +139,23 @@ export function Hr() {
   if (error) return <ErrorState error={error} retry={reload} />;
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'me', label: 'Me' },
+    ...(me && (me.is_admin || me.manages || me.employee) ? [{ id: 'attendance' as Tab, label: 'Attendance' }] : []),
     ...(me && (me.is_admin || me.manages) ? [{ id: 'team' as Tab, label: 'Team leave', count: me.pending_for_me || undefined }] : []),
     { id: 'away', label: 'Who’s away' },
     { id: 'people', label: 'People' },
-    ...(me?.is_admin ? [{ id: 'payroll' as Tab, label: 'Payroll' }] : []),
+    ...(me?.is_admin ? [{ id: 'payroll' as Tab, label: 'Payroll' }, { id: 'settings' as Tab, label: 'Settings' }] : []),
   ];
   // A leave notification links to ?tab=leave: the team's requests for managers, your own for everyone else.
   const asked = params.get('tab');
   const tab: Tab = tabs.some((t) => t.id === asked) ? (asked as Tab) : asked === 'leave' && me && (me.is_admin || me.manages) ? 'team' : 'me';
   return (
     <Page width="full" className="max-w-6xl">
-      <PageHeader title="HR" description="Leave, payslips and the people who work here. Pay and personal details are only shown to admins and to the person themselves." />
+      <PageHeader title="HR" description="Clocking in and out, leave, payslips and the people who work here. Pay and personal details are only shown to admins and to the person themselves." />
       <TabBar aria-label="HR" value={tab} onChange={(t) => setParams(t === 'me' ? {} : { tab: t })} tabs={tabs} />
       {!me && <LoadingRows rows={4} />}
       {me && tab === 'me' && <MyHr me={me} currency={currency} />}
+      {me && tab === 'attendance' && <Attendance isAdmin={me.is_admin} manages={me.manages} myEmployeeId={me.employee?.id ?? null} />}
+      {me && tab === 'settings' && <HrSettings />}
       {me && tab === 'team' && <TeamLeave isAdmin={me.is_admin} />}
       {me && tab === 'away' && <WhosAway />}
       {me && tab === 'people' && <People isAdmin={me.is_admin} currency={currency} />}
@@ -159,7 +171,8 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
   const confirm = useConfirm();
   const [asking, setAsking] = useState(false);
   const { data: leave, reload } = useApi<Leave[]>('/hr/leave?scope=mine');
-  const { data: detail } = useApi<{ payslips: { id: string; period: string; net_cents: number; allowances_cents: number; deductions_cents: number; base_cents: number; status: string }[] }>(me.employee ? `/hr/employees/${me.employee.id}` : null);
+  const { me: session } = useSession();
+  const { data: detail } = useApi<{ payslips: { id: string; period: string; net_cents: number; allowances_cents: number; deductions_cents: number; base_cents: number; status: string; note: string }[] }>(me.employee ? `/hr/employees/${me.employee.id}` : null);
   useRealtime((e) => e.type === 'hr.updated' && reload());
   if (!me.employee) {
     return (
@@ -172,6 +185,7 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
   const b = me.balance!;
   return (
     <div className="flex flex-col gap-5">
+      <ClockCard />
       <section aria-label="About you" className="flex flex-wrap items-center gap-4 rounded-3xl border bg-card p-4">
         <Avatar user={{ name: e.name, color: 'mint' }} size="lg" />
         <div className="flex min-w-0 flex-1 flex-col">
@@ -234,6 +248,14 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
                   {formatMoney(p.base_cents, currency)} + {formatMoney(p.allowances_cents, currency)} − {formatMoney(p.deductions_cents, currency)}
                 </span>
                 <span className="font-semibold tabular-nums">{formatMoney(p.net_cents, currency)}</span>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={`Print payslip for ${monthLabel(p.period)}`}
+                  onClick={() => printPayslip({ workspace: session!.workspace.name, period: p.period, name: e.name, jobTitle: e.job_title, paymentDetails: e.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: p.status, currency })}
+                >
+                  <Icon name="download" />
+                </Button>
               </li>
             ))}
           </ul>
@@ -252,7 +274,8 @@ function LeaveForm({ employeeId, onDone }: { employeeId?: string; onDone: (ok: b
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
   const [reason, setReason] = useState('');
-  const days = start && end && end >= start ? countWorkingDays(start, end) : 0;
+  const { data: preview } = useApi<{ days: number; holidays?: { date: string; name: string }[] }>(start && end && end >= start ? `/hr/leave/days?start=${start}&end=${end}${employeeId ? `&employeeId=${employeeId}` : ''}` : null, [start, end]);
+  const days = start && end && end >= start ? (preview?.days ?? 0) : 0;
   return (
     <form
       className="flex flex-col gap-4"
@@ -272,7 +295,11 @@ function LeaveForm({ employeeId, onDone }: { employeeId?: string; onDone: (ok: b
           <DatePicker value={end} onChange={(v) => setEnd(v ?? '')} min={start || undefined} placeholder="Pick a day" />
         </FormField>
       </div>
-      {!!days && <p className="-mt-2 text-sm text-muted-foreground">{days} working day{days === 1 ? '' : 's'} (weekends aren’t counted)</p>}
+      {!!start && !!end && preview && (
+        <p className="-mt-2 text-sm text-muted-foreground">
+          {days ? `${days} working day${days === 1 ? '' : 's'}` : 'No working days in these dates'} (days off{preview.holidays?.length ? ` and ${preview.holidays.map((h) => h.name).join(', ')}` : ' and public holidays'} aren’t counted)
+        </p>
+      )}
       <FormField label="Note (optional)">
         <Textarea rows={2} maxLength={1000} value={reason} onChange={(e) => setReason(e.target.value)} />
       </FormField>
@@ -286,12 +313,6 @@ function LeaveForm({ employeeId, onDone }: { employeeId?: string; onDone: (ok: b
       </FormActions>
     </form>
   );
-}
-
-export function countWorkingDays(start: string, end: string) {
-  let n = 0;
-  for (let x = new Date(`${start}T00:00:00Z`); x <= new Date(`${end}T00:00:00Z`) && n < 400; x.setUTCDate(x.getUTCDate() + 1)) if (x.getUTCDay() % 6 !== 0) n++;
-  return n;
 }
 
 // ---------- Team leave ----------
@@ -428,6 +449,7 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
   const { data, error, reload } = useApi<Employee[]>('/hr/employees');
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<Employee | null>(null);
+  const [view, setView] = useState<'cards' | 'chart'>('cards');
   useRealtime((e) => e.type === 'hr.updated' && reload());
   if (error) return <ErrorState error={error} retry={reload} />;
   const active = (data ?? []).filter((e) => e.active);
@@ -436,6 +458,15 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          aria-label="View"
+          value={view}
+          onChange={setView}
+          options={[
+            { value: 'cards', label: 'Cards' },
+            { value: 'chart', label: 'Org chart' },
+          ]}
+        />
         <p className="mr-auto text-sm text-muted-foreground">
           {active.length} {active.length === 1 ? 'person' : 'people'}
           {isAdmin && payroll > 0 && ` · ${formatMoney(payroll, currency)} a month in salaries`}
@@ -452,7 +483,8 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
           {isAdmin ? 'Add the people who work here — staff with or without a Küü account — to track leave and run payroll.' : 'An admin adds people here.'}
         </EmptyState>
       )}
-      {[{ list: active, title: 'Current' }, { list: left, title: 'Former' }].map(
+      {data && view === 'chart' && <OrgChart employees={data} onOpen={(id) => setOpen(data.find((e) => e.id === id) ?? null)} />}
+      {view === 'cards' && [{ list: active, title: 'Current' }, { list: left, title: 'Former' }].map(
         (g) =>
           g.list.length > 0 && (
             <section key={g.title} aria-label={g.title} className="flex flex-col gap-2">
@@ -502,11 +534,17 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
     paymentDetails: employee?.payment_details ?? '',
     emergencyContact: employee?.emergency_contact ?? '',
     notes: employee?.notes ?? '',
+    scheduleStart: employee?.schedule_start ?? '09:00',
+    scheduleEnd: employee?.schedule_end ?? '17:00',
+    kioskPin: '',
   });
+  const [workDays, setWorkDays] = useState<number[]>(employee?.work_days ?? [1, 2, 3, 4, 5]);
+  const [removePin, setRemovePin] = useState(false);
+  const pinOk = !f.kioskPin || /^\d{4,8}$/.test(f.kioskPin);
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
   const salary = f.salary ? parseMoney(f.salary) : 0;
   const leaveDays = Number(f.annualLeaveDays);
-  const valid = f.name.trim() && salary !== null && Number.isFinite(leaveDays) && leaveDays >= 0 && (!f.endDate || !f.startDate || f.endDate >= f.startDate);
+  const valid = f.name.trim() && salary !== null && Number.isFinite(leaveDays) && leaveDays >= 0 && (!f.endDate || !f.startDate || f.endDate >= f.startDate) && workDays.length > 0 && f.scheduleStart && f.scheduleEnd && f.scheduleStart !== f.scheduleEnd && pinOk;
   return (
     <form
       className="flex flex-col gap-4"
@@ -529,6 +567,10 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           paymentDetails: f.paymentDetails,
           emergencyContact: f.emergencyContact,
           notes: f.notes,
+          scheduleStart: f.scheduleStart,
+          scheduleEnd: f.scheduleEnd,
+          workDays,
+          ...(removePin ? { kioskPin: null } : f.kioskPin ? { kioskPin: f.kioskPin } : {}),
         };
         onDone(!!(await act(() => (employee ? api.patch(`/hr/employees/${employee.id}`, body) : api.post('/hr/employees', body)), employee ? 'Saved' : `${f.name} added`)));
       }}
@@ -578,6 +620,46 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
         <FormField label="Annual leave (days a year)">
           <Input inputMode="decimal" value={f.annualLeaveDays} onChange={(e) => set('annualLeaveDays')(e.target.value)} />
         </FormField>
+      </div>
+      <fieldset className="flex flex-col gap-3 rounded-2xl border p-3">
+        <legend className="px-1 text-sm font-medium">Working hours</legend>
+        <div className="grid max-w-sm grid-cols-2 gap-4">
+          <FormField label="Starts">
+            <TimePicker value={f.scheduleStart} onChange={set('scheduleStart')} aria-label="Starts" className="w-full" />
+          </FormField>
+          <FormField label="Ends" error={f.scheduleStart === f.scheduleEnd ? 'Same as the start' : undefined}>
+            <TimePicker value={f.scheduleEnd} onChange={set('scheduleEnd')} aria-label="Ends" className="w-full" />
+          </FormField>
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <span className="text-sm" id="work-days-label">
+            Work days
+          </span>
+          <div className="flex flex-wrap gap-1.5" role="group" aria-labelledby="work-days-label">
+            {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+              const on = workDays.includes(day);
+              return (
+                <button
+                  key={day}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => setWorkDays(on ? workDays.filter((x) => x !== day) : [...workDays, day])}
+                  className={cn('h-9 min-w-11 rounded-full border px-3 text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none', on ? 'border-primary bg-primary text-primary-foreground' : 'bg-background text-muted-foreground hover:bg-muted')}
+                >
+                  {new Date(Date.UTC(2026, 0, 4 + day)).toLocaleDateString(undefined, { weekday: 'short', timeZone: 'UTC' })}
+                </button>
+              );
+            })}
+          </div>
+          {!workDays.length && <span className="text-xs text-destructive">Pick at least one day</span>}
+        </div>
+        <span className="text-xs text-muted-foreground">Used for lateness, overtime and counting leave days.</span>
+      </fieldset>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-4">
+        <FormField label={employee?.has_kiosk_pin ? 'New kiosk PIN' : 'Kiosk PIN'} hint={employee?.has_kiosk_pin ? 'Leave empty to keep the current one' : 'For clocking in at the shared device. 4–8 digits.'} error={!pinOk ? '4 to 8 digits' : undefined}>
+          <PasswordInput inputMode="numeric" autoComplete="new-password" maxLength={8} value={f.kioskPin} disabled={removePin} onChange={(e) => set('kioskPin')(e.target.value.replace(/\D/g, ''))} />
+        </FormField>
+        {employee?.has_kiosk_pin && <CheckboxField className="self-center" label="Remove their kiosk PIN" checked={removePin} onCheckedChange={(v) => setRemovePin(!!v)} />}
       </div>
       <FormField label="How they’re paid" hint="Bank account or mobile money number, for payroll. Only admins see this.">
         <Input maxLength={1000} value={f.paymentDetails} onChange={(e) => set('paymentDetails')(e.target.value)} />
@@ -648,6 +730,8 @@ function EmployeePanel({ id, employees, isAdmin, currency, onClose }: { id: stri
             {field('Phone', data.phone)}
             {field('Started', data.start_date && d(data.start_date))}
             {field('Left', data.end_date && d(data.end_date))}
+            {field('Hours', scheduleLabel({ start: data.schedule_start, end: data.schedule_end, days: data.work_days }))}
+            {data.has_kiosk_pin !== undefined && field('Kiosk PIN', data.has_kiosk_pin ? 'Set' : 'Not set')}
             {data.salary_cents !== undefined && field('Monthly salary', formatMoney(data.salary_cents, currency))}
             {data.payment_details !== undefined && field('Paid to', data.payment_details)}
             {data.emergency_contact !== undefined && field('Emergency contact', data.emergency_contact)}
@@ -738,6 +822,7 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
   const act = useAction();
   const confirm = useConfirm();
   const { data, error, reload } = useApi<Run>(`/hr/payroll/${id}`);
+  const workspaceName = useSession().me!.workspace.name;
   const [editing, setEditing] = useState<Payslip | null>(null);
   const status = async (s: 'draft' | 'approved' | 'paid', done: string) => {
     if (await act(() => api.post(`/hr/payroll/${id}/status`, { status: s }), done)) reload();
@@ -797,7 +882,9 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                   <th className="py-2 text-right font-medium">+ Allowances</th>
                   <th className="py-2 text-right font-medium">− Deductions</th>
                   <th className="py-2 text-right font-medium">Net</th>
-                  {data.status === 'draft' && <th className="py-2" />}
+                  <th className="py-2">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -811,6 +898,18 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                     <td className="py-2 text-right tabular-nums">{formatMoney(p.allowances_cents, currency)}</td>
                     <td className="py-2 text-right tabular-nums">{formatMoney(p.deductions_cents, currency)}</td>
                     <td className="py-2 text-right font-semibold tabular-nums">{formatMoney(p.net_cents, currency)}</td>
+                    {data.status !== 'draft' && (
+                      <td className="py-1 pl-1 text-right">
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={`Print ${p.employee.name}’s payslip`}
+                          onClick={() => printPayslip({ workspace: workspaceName, period: data.period, name: p.employee.name, jobTitle: p.employee.job_title, paymentDetails: p.employee.payment_details, base: p.base_cents, allowances: p.allowances_cents, deductions: p.deductions_cents, net: p.net_cents, note: p.note, status: data.status, currency })}
+                        >
+                          <Icon name="download" />
+                        </Button>
+                      </td>
+                    )}
                     {data.status === 'draft' && (
                       <td className="py-1 pl-1 text-right">
                         <Button size="icon-xs" variant="ghost" aria-label={`Adjust ${p.employee.name}’s pay`} onClick={() => setEditing(p)}>

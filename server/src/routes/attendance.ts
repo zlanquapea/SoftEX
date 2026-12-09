@@ -1,0 +1,651 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { atLeast, isAdmin, type Auth } from '../access.js';
+import type { Row } from '../db.js';
+import { audit, authOf, notify, type Ctx } from '../context.js';
+import { csvCell } from '../csv.js';
+import { addDays, DAY, eachDay, HHMM, localDay, parseWorkDays, toMinutes, validTimeZone, wallClock, weekday, weekStart, zonedToUtc } from '../hrtime.js';
+import { badRequest, forbidden, hashPassword, HttpError, newId, notFound, now, parse, parsePatch, sha256, verifyPassword } from '../util.js';
+import { requireApp } from './apps.js';
+import { rateLimit } from './auth.js';
+
+const Pin = z.string().regex(/^\d{4,8}$/, 'A PIN is 4 to 8 digits');
+/** PINs anyone could guess at a shared kiosk: one digit repeated, or a straight run up or down. */
+export function weakPin(pin: string) {
+  if (/^(\d)\1+$/.test(pin)) return true;
+  const up = '01234567890123456789';
+  const down = '98765432109876543210';
+  return up.includes(pin) || down.includes(pin);
+}
+
+/** A stretch of work longer than this is almost certainly a missed clock-out. */
+const MAX_SHIFT_MINUTES = 16 * 60;
+const KIOSK_FAILS = 5;
+
+export interface HrSettings {
+  timezone: string;
+  grace: number;
+}
+
+export interface DayFacts {
+  date: string;
+  status: 'in' | 'done' | 'absent' | 'expected' | 'leave' | 'holiday' | 'off' | 'not_employed' | 'future';
+  minutes: number;
+  first_in: string | null;
+  last_out: string | null;
+  late_minutes: number;
+  early_minutes: number;
+  overtime_minutes: number;
+  missing_out: boolean;
+  holiday: string | null;
+}
+
+/** Each person's working pattern, with safe defaults for anything unset. */
+export function scheduleOf(e: Row) {
+  const days = parseWorkDays(e.work_days);
+  return {
+    start: HHMM.test(String(e.schedule_start)) ? String(e.schedule_start) : '09:00',
+    end: HHMM.test(String(e.schedule_end)) ? String(e.schedule_end) : '17:00',
+    days: days.length ? days : [1, 2, 3, 4, 5],
+  };
+}
+
+const scheduledMinutes = (s: ReturnType<typeof scheduleOf>) => {
+  const length = toMinutes(s.end) - toMinutes(s.start);
+  return length > 0 ? length : length + 24 * 60;
+};
+
+/**
+ * What happened on one day for one person: hours, lateness, leaving early and overtime, all on the
+ * office clock. `sessions` are that person's attendance rows that started that day.
+ */
+export function dayFacts(input: {
+  date: string;
+  employee: Row;
+  sessions: Row[];
+  onLeave: boolean;
+  holiday: string | null;
+  settings: HrSettings;
+  nowMs?: number;
+}): DayFacts {
+  const { date, employee: e, sessions, onLeave, holiday, settings } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  const tz = settings.timezone;
+  const today = localDay(nowMs, tz);
+  const s = scheduleOf(e);
+  const workDay = s.days.includes(weekday(date)) && !holiday;
+  const employed = (!e.start_date || e.start_date <= date) && (!e.end_date || e.end_date >= date);
+  const sorted = [...sessions].sort((a, b) => String(a.clock_in).localeCompare(String(b.clock_in)));
+  let minutes = 0;
+  for (const x of sorted) {
+    const end = x.clock_out ? Date.parse(x.clock_out) : Math.min(nowMs, Date.parse(x.clock_in) + MAX_SHIFT_MINUTES * 60_000);
+    minutes += Math.max(0, Math.round((end - Date.parse(x.clock_in)) / 60_000));
+  }
+  const open = sorted.find((x) => !x.clock_out);
+  const missingOut = !!open && (date < today || nowMs - Date.parse(open.clock_in) > MAX_SHIFT_MINUTES * 60_000);
+  const firstIn = sorted[0]?.clock_in ?? null;
+  const closed = sorted.length && !open ? sorted.reduce((m, x) => (x.clock_out > m ? x.clock_out : m), '') : null;
+  const late = workDay && firstIn ? Math.max(0, wallClock(firstIn, tz).minutes - toMinutes(s.start)) : 0;
+  const lateMinutes = late > settings.grace ? late : 0;
+  let early = 0;
+  if (workDay && closed && toMinutes(s.end) > toMinutes(s.start)) {
+    const out = wallClock(closed, tz);
+    if (out.day === date) early = Math.max(0, toMinutes(s.end) - out.minutes);
+  }
+  const overtime = Math.max(0, minutes - (workDay ? scheduledMinutes(s) : 0));
+  let status: DayFacts['status'];
+  if (sorted.length) status = open && !missingOut ? 'in' : 'done';
+  else if (!employed) status = 'not_employed';
+  else if (date > today) status = 'future';
+  else if (onLeave && workDay) status = 'leave';
+  else if (holiday && s.days.includes(weekday(date))) status = 'holiday';
+  else if (!workDay) status = 'off';
+  else if (date < today) status = 'absent';
+  else status = wallClock(nowMs, tz).minutes > toMinutes(s.start) + settings.grace ? 'absent' : 'expected';
+  return {
+    date,
+    status,
+    minutes,
+    first_in: firstIn,
+    last_out: closed || null,
+    late_minutes: lateMinutes,
+    early_minutes: early > settings.grace ? early : 0,
+    overtime_minutes: overtime,
+    missing_out: missingOut,
+    holiday,
+  };
+}
+
+/**
+ * Time and attendance: clocking in and out (from your own account, or at a shared kiosk with a PIN),
+ * the daily register for managers, monthly reports, corrections, public holidays and the HR clock.
+ */
+export function attendanceRouter(ctx: Ctx) {
+  const r = Router();
+  const { db } = ctx;
+  const guard = (auth: Auth) => requireApp(ctx, auth, 'hr', 'HR');
+  const changed = (workspaceId: string) => ctx.hub.publish(workspaceId, { type: 'hr.updated' }, { kind: 'workspace' });
+
+  const settingsOf = async (workspaceId: string): Promise<HrSettings> => {
+    const ws = await db.get('SELECT hr_timezone, hr_grace_minutes FROM workspaces WHERE id = ?', workspaceId);
+    const tz = String(ws?.hr_timezone ?? 'UTC');
+    return { timezone: validTimeZone(tz) ? tz : 'UTC', grace: Number(ws?.hr_grace_minutes ?? 10) };
+  };
+  const holidaysBetween = async (workspaceId: string, first: string, last: string) =>
+    new Map((await db.all('SELECT date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ?', workspaceId, first, last)).map((h) => [h.date as string, h.name as string]));
+  const myEmployee = (auth: Auth) => db.get('SELECT * FROM employees WHERE workspace_id = ? AND user_id = ?', auth.workspaceId, auth.userId);
+  const reportIds = async (auth: Auth) => {
+    const me = await myEmployee(auth);
+    if (!me) return [];
+    return (await db.all('SELECT id FROM employees WHERE manager_id = ?', me.id)).map((e) => e.id as string);
+  };
+  const loadEmployee = async (auth: Auth, id: string) => {
+    const e = await db.get('SELECT * FROM employees WHERE id = ? AND workspace_id = ?', id, auth.workspaceId);
+    if (!e) throw notFound('Employee');
+    return e;
+  };
+  /** Admins see everyone; managers see the people who report to them; anyone else, only themselves. */
+  const canSee = async (auth: Auth, employee: Row) => isAdmin(auth) || employee.user_id === auth.userId || (await reportIds(auth)).includes(employee.id);
+  const canCorrect = async (auth: Auth, employee: Row) => isAdmin(auth) || (employee.user_id !== auth.userId && (await reportIds(auth)).includes(employee.id));
+
+  const serializeSession = (x: Row) => ({
+    id: x.id,
+    employee_id: x.employee_id,
+    work_date: x.work_date,
+    clock_in: x.clock_in,
+    clock_out: x.clock_out,
+    source: x.source,
+    note: x.note,
+    edited: !!x.edited_by,
+  });
+
+  /** Close a stretch that was left open on an earlier day at that day's scheduled end, and say so. */
+  const closeForgotten = async (employee: Row, open: Row, settings: HrSettings) => {
+    const s = scheduleOf(employee);
+    let out = zonedToUtc(open.work_date, s.end, settings.timezone);
+    if (out <= open.clock_in) out = new Date(Date.parse(open.clock_in) + 60_000).toISOString();
+    const maxOut = new Date(Date.parse(open.clock_in) + MAX_SHIFT_MINUTES * 60_000).toISOString();
+    if (out > maxOut) out = maxOut;
+    const note = [open.note, 'Clock-out was missed, so it was closed at the scheduled end of the day.'].filter(Boolean).join(' ');
+    await db.update('attendance', open.id, { clock_out: out, note: note.slice(0, 500), updated_at: now() });
+    return out;
+  };
+
+  /** Clock someone in or out. Returns what happened, for the person and the kiosk to show. */
+  const punch = async (workspaceId: string, employee: Row, action: 'in' | 'out' | 'toggle', source: 'self' | 'kiosk', note: string) => {
+    const settings = await settingsOf(workspaceId);
+    const today = localDay(Date.now(), settings.timezone);
+    if (employee.end_date && employee.end_date < today) throw badRequest('This person no longer works here');
+    const open = await db.get('SELECT * FROM attendance WHERE employee_id = ? AND clock_out IS NULL ORDER BY clock_in DESC', employee.id);
+    const stale = open && (open.work_date < today || Date.now() - Date.parse(open.clock_in) > MAX_SHIFT_MINUTES * 60_000);
+    let closedForgotten: string | null = null;
+    if (stale) closedForgotten = await closeForgotten(employee, open, settings);
+    const isIn = open && !stale;
+    const doing = action === 'toggle' ? (isIn ? 'out' : 'in') : action;
+    if (doing === 'in' && isIn) throw badRequest(`Already clocked in since ${wallClockLabel(open.clock_in, settings.timezone)}`);
+    if (doing === 'out' && !isIn) {
+      if (!closedForgotten) throw badRequest('Not clocked in');
+      // The only open clock-in was from an earlier day: closing that is the clock-out.
+      await changed(workspaceId);
+      return { action: 'out' as const, at: closedForgotten, name: employee.name, today_minutes: 0, late_minutes: 0, closed_forgotten: closedForgotten };
+    }
+    const at = now();
+    if (doing === 'in' || !open) {
+      await db.insert('attendance', { id: newId(), workspace_id: workspaceId, employee_id: employee.id, work_date: today, clock_in: at, clock_out: null, source, note, created_at: at, updated_at: at });
+    } else {
+      const merged = [open.note, note].filter(Boolean).join(' · ').slice(0, 500);
+      await db.update('attendance', open.id, { clock_out: at, note: merged, updated_at: at });
+    }
+    await changed(workspaceId);
+    const sessions = await db.all('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ?', employee.id, today);
+    const facts = dayFacts({ date: today, employee, sessions, onLeave: false, holiday: null, settings });
+    return { action: doing, at, name: employee.name, today_minutes: facts.minutes, late_minutes: doing === 'in' && sessions.length === 1 ? facts.late_minutes : 0, closed_forgotten: closedForgotten };
+  };
+  const wallClockLabel = (iso: string, tz: string) => {
+    const w = wallClock(iso, tz);
+    return `${String(Math.floor(w.minutes / 60)).padStart(2, '0')}:${String(w.minutes % 60).padStart(2, '0')}`;
+  };
+
+  /** Days in [first, last] each employee was on approved leave. */
+  const leaveDays = async (ids: string[], first: string, last: string) => {
+    const out = new Map<string, Set<string>>();
+    if (!ids.length) return out;
+    const rows = await db.all(
+      `SELECT employee_id, start_date, end_date FROM leave_requests WHERE status = 'approved' AND end_date >= ? AND start_date <= ? AND employee_id IN (${ids.map(() => '?').join(',')})`,
+      first,
+      last,
+      ...ids,
+    );
+    for (const l of rows) {
+      const set = out.get(l.employee_id) ?? new Set<string>();
+      for (const d of eachDay(l.start_date > first ? l.start_date : first, l.end_date < last ? l.end_date : last)) set.add(d);
+      out.set(l.employee_id, set);
+    }
+    return out;
+  };
+  const sessionsBetween = async (ids: string[], first: string, last: string) => {
+    const out = new Map<string, Row[]>();
+    if (!ids.length) return out;
+    const rows = await db.all(`SELECT * FROM attendance WHERE work_date >= ? AND work_date <= ? AND employee_id IN (${ids.map(() => '?').join(',')}) ORDER BY clock_in`, first, last, ...ids);
+    for (const x of rows) out.set(`${x.employee_id}|${x.work_date}`, [...(out.get(`${x.employee_id}|${x.work_date}`) ?? []), x]);
+    return out;
+  };
+
+  /** Day-by-day facts and totals for each person over a range of dates. */
+  const summarize = async (workspaceId: string, employees: Row[], first: string, last: string, settings: HrSettings) => {
+    const ids = employees.map((e) => e.id as string);
+    const [holidays, leave, sessions] = await Promise.all([holidaysBetween(workspaceId, first, last), leaveDays(ids, first, last), sessionsBetween(ids, first, last)]);
+    const days = eachDay(first, last);
+    return employees.map((e) => {
+      const facts = days.map((date) => dayFacts({ date, employee: e, sessions: sessions.get(`${e.id}|${date}`) ?? [], onLeave: leave.get(e.id)?.has(date) ?? false, holiday: holidays.get(date) ?? null, settings }));
+      const count = (status: DayFacts['status']) => facts.filter((f) => f.status === status).length;
+      const s = scheduleOf(e);
+      return {
+        employee: { id: e.id, name: e.name, user_id: e.user_id, job_title: e.job_title, department: e.department },
+        schedule: s,
+        days: facts,
+        totals: {
+          // Work days so far (days still ahead aren't counted until they come).
+          scheduled_days: facts.filter((f) => !['not_employed', 'off', 'holiday', 'future'].includes(f.status) && s.days.includes(weekday(f.date)) && !f.holiday).length,
+          present_days: facts.filter((f) => f.status === 'in' || f.status === 'done').length,
+          late_days: facts.filter((f) => f.late_minutes > 0).length,
+          late_minutes: facts.reduce((n, f) => n + f.late_minutes, 0),
+          early_days: facts.filter((f) => f.early_minutes > 0).length,
+          absent_days: count('absent'),
+          leave_days: count('leave'),
+          worked_minutes: facts.reduce((n, f) => n + f.minutes, 0),
+          overtime_minutes: facts.reduce((n, f) => n + f.overtime_minutes, 0),
+          missing_outs: facts.filter((f) => f.missing_out).length,
+        },
+      };
+    });
+  };
+
+  /** The people whose attendance this person may look at as a register (admins: all, managers: their team). */
+  const registerScope = async (auth: Auth, day: string) => {
+    let rows: Row[];
+    if (isAdmin(auth)) rows = await db.all('SELECT * FROM employees WHERE workspace_id = ? ORDER BY department, name', auth.workspaceId);
+    else {
+      const ids = await reportIds(auth);
+      if (!ids.length) throw forbidden('Only managers and admins can see the attendance register');
+      rows = await db.all(`SELECT * FROM employees WHERE workspace_id = ? AND id IN (${ids.map(() => '?').join(',')}) ORDER BY department, name`, auth.workspaceId, ...ids);
+    }
+    return rows.filter((e) => (!e.start_date || e.start_date <= day) && (!e.end_date || e.end_date >= day));
+  };
+
+  // ----- Your own clock -----
+
+  r.get('/hr/clock', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const settings = await settingsOf(auth.workspaceId);
+    const today = localDay(Date.now(), settings.timezone);
+    const me = await myEmployee(auth);
+    if (!me) return res.json({ employee: null, timezone: settings.timezone, today });
+    const monday = weekStart(today);
+    const [summary] = await summarize(auth.workspaceId, [me], monday, addDays(monday, 6), settings);
+    const open = await db.get('SELECT * FROM attendance WHERE employee_id = ? AND clock_out IS NULL ORDER BY clock_in DESC', me.id);
+    const recent = await db.all('SELECT * FROM attendance WHERE employee_id = ? ORDER BY clock_in DESC LIMIT 12', me.id);
+    const todayFacts = summary.days.find((d) => d.date === today)!;
+    res.json({
+      employee: { id: me.id, name: me.name, has_kiosk_pin: !!me.kiosk_pin_hash },
+      timezone: settings.timezone,
+      grace_minutes: settings.grace,
+      today,
+      schedule: scheduleOf(me),
+      open: open ? serializeSession(open) : null,
+      forgotten: !!open && todayFacts.date !== open.work_date,
+      today_facts: todayFacts,
+      week: summary.days,
+      week_minutes: summary.totals.worked_minutes,
+      recent: recent.map(serializeSession),
+    });
+  });
+
+  r.post('/hr/clock', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const b = parse(z.object({ action: z.enum(['in', 'out']), note: z.string().trim().max(300).default('') }), req.body);
+    const me = await myEmployee(auth);
+    if (!me) throw badRequest('Your account isn’t linked to an employee record yet. Ask an admin to add you in HR.');
+    res.json(await punch(auth.workspaceId, me, b.action, 'self', b.note));
+  });
+
+  /** Set your own kiosk PIN (admins can also set anyone's from their employee record). */
+  r.put('/hr/me/pin', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const { pin } = parse(z.object({ pin: Pin }), req.body);
+    if (weakPin(pin)) throw badRequest('That PIN is too easy to guess. Avoid repeated digits and runs like 1234.');
+    const me = await myEmployee(auth);
+    if (!me) throw badRequest('Your account isn’t linked to an employee record yet');
+    await db.update('employees', me.id, { kiosk_pin_hash: hashPin(pin), updated_at: now() });
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.kiosk_pin_set', 'employee', me.id, { name: me.name });
+    res.json({ ok: true });
+  });
+
+  // ----- Kiosk: a shared device at the door, opened by a lead or admin -----
+
+  const kioskGuard = async (auth: Auth) => {
+    await guard(auth);
+    if (!atLeast(auth, 'lead')) throw forbidden('A lead, admin or owner opens the kiosk on the shared device');
+  };
+
+  r.get('/hr/kiosk/roster', async (req, res) => {
+    const auth = authOf(req);
+    await kioskGuard(auth);
+    const settings = await settingsOf(auth.workspaceId);
+    const today = localDay(Date.now(), settings.timezone);
+    const staff = (await db.all('SELECT * FROM employees WHERE workspace_id = ? ORDER BY name', auth.workspaceId)).filter((e) => (!e.start_date || e.start_date <= today) && (!e.end_date || e.end_date >= today));
+    const open = new Map((await db.all('SELECT employee_id, clock_in, work_date FROM attendance WHERE workspace_id = ? AND clock_out IS NULL', auth.workspaceId)).map((x) => [x.employee_id, x]));
+    const ws = await db.get('SELECT name FROM workspaces WHERE id = ?', auth.workspaceId);
+    const me = await myEmployee(auth);
+    res.json({
+      workspace: ws?.name ?? '',
+      // Whoever opens the kiosk needs their own PIN to leave it.
+      exit_pin: !!me?.kiosk_pin_hash,
+      timezone: settings.timezone,
+      people: staff.map((e) => {
+        const o = open.get(e.id);
+        const isIn = !!o && o.work_date === today;
+        return { id: e.id, name: e.name, job_title: e.job_title, department: e.department, has_pin: !!e.kiosk_pin_hash, in: isIn, since: isIn ? o!.clock_in : null };
+      }),
+    });
+  });
+
+  /**
+   * Leaving kiosk mode takes the PIN of whoever opened it, so nobody at the shared device can walk
+   * away into their account. Wrong PINs count towards the same lock-out as punches.
+   */
+  r.post('/hr/kiosk/unlock', async (req, res) => {
+    const auth = authOf(req);
+    await kioskGuard(auth);
+    const { pin } = parse(z.object({ pin: z.string().max(20) }), req.body);
+    const me = await myEmployee(auth);
+    if (!me?.kiosk_pin_hash) return res.json({ ok: true });
+    await checkPin(auth, me, pin);
+    res.json({ ok: true });
+  });
+
+  /** Check someone's kiosk PIN; only wrong PINs count, so people who punch all day are never locked out. */
+  const checkPin = async (auth: Auth, e: Row, pin: string) => {
+    const key = sha256(`kiosk:${e.id}`);
+    const tries = await db.get('SELECT count FROM rate_limits WHERE key = ? AND reset_at >= ?', key, now());
+    if (tries && Number(tries.count) >= KIOSK_FAILS) throw new HttpError(429, 'Too many wrong PINs. Wait 15 minutes, or ask an admin to reset it.');
+    if (!/^\d{4,8}$/.test(pin) || !verifyPassword(pin, e.kiosk_pin_hash)) {
+      await rateLimit(ctx, `kiosk:${e.id}`, KIOSK_FAILS + 1).catch(() => undefined);
+      const left = KIOSK_FAILS - Number(tries?.count ?? 0) - 1;
+      if (left <= 0) await audit(ctx, auth.workspaceId, auth.userId, 'hr.kiosk_locked', 'employee', e.id, { name: e.name });
+      throw badRequest(left > 0 ? `That PIN isn’t right. ${left} ${left === 1 ? 'try' : 'tries'} left.` : 'Too many wrong PINs. Wait 15 minutes, or ask an admin to reset it.');
+    }
+    await db.run('DELETE FROM rate_limits WHERE key = ?', key);
+  };
+
+  r.post('/hr/kiosk/punch', async (req, res) => {
+    const auth = authOf(req);
+    await kioskGuard(auth);
+    const b = parse(z.object({ employeeId: z.string(), pin: z.string().max(20) }), req.body);
+    const e = await loadEmployee(auth, b.employeeId);
+    if (!e.kiosk_pin_hash) throw badRequest(`${e.name} has no kiosk PIN yet. They can set one in HR, or an admin can.`);
+    await checkPin(auth, e, b.pin);
+    res.json(await punch(auth.workspaceId, e, 'toggle', 'kiosk', ''));
+  });
+
+  // ----- Register, reports and corrections -----
+
+  r.get('/hr/attendance', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const settings = await settingsOf(auth.workspaceId);
+    const q = parse(z.object({ date: z.string().regex(DAY).optional() }), req.query);
+    const date = q.date ?? localDay(Date.now(), settings.timezone);
+    const staff = await registerScope(auth, date);
+    const rows = await summarize(auth.workspaceId, staff, date, date, settings);
+    const ids = staff.map((e) => e.id as string);
+    const sessions = await sessionsBetween(ids, date, date);
+    // Clock-ins left open from earlier days, for whoever is in this register.
+    const forgotten = ids.length
+      ? await db.all(`SELECT a.*, e.name FROM attendance a JOIN employees e ON e.id = a.employee_id WHERE a.clock_out IS NULL AND a.work_date < ? AND a.employee_id IN (${ids.map(() => '?').join(',')}) ORDER BY a.clock_in`, date, ...ids)
+      : [];
+    const people = rows.map((row) => ({ ...row, day: row.days[0], days: undefined, sessions: (sessions.get(`${row.employee.id}|${date}`) ?? []).map(serializeSession) }));
+    const tally = (s: string) => people.filter((p) => p.day.status === s).length;
+    res.json({
+      date,
+      timezone: settings.timezone,
+      holiday: (await holidaysBetween(auth.workspaceId, date, date)).get(date) ?? null,
+      summary: {
+        in: tally('in'),
+        done: tally('done'),
+        late: people.filter((p) => p.day.late_minutes > 0).length,
+        absent: tally('absent'),
+        expected: tally('expected'),
+        leave: tally('leave'),
+        off: tally('off') + tally('holiday'),
+        scheduled: people.filter((p) => !['off', 'holiday', 'not_employed'].includes(p.day.status)).length,
+      },
+      people,
+      forgotten: forgotten.map((x) => ({ ...serializeSession(x), employee_name: x.name })),
+      can_correct: isAdmin(auth) ? 'all' : 'team',
+    });
+  });
+
+  const Month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+  r.get('/hr/attendance/report', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const settings = await settingsOf(auth.workspaceId);
+    const q = parse(z.object({ month: Month.optional(), employeeId: z.string().optional(), format: z.enum(['json', 'csv']).default('json') }), req.query);
+    const month = q.month ?? localDay(Date.now(), settings.timezone).slice(0, 7);
+    const [y, m] = month.split('-').map(Number);
+    const first = `${month}-01`;
+    const last = `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+    let staff: Row[];
+    if (q.employeeId) {
+      const e = await loadEmployee(auth, q.employeeId);
+      if (!(await canSee(auth, e))) throw forbidden('You can see your own attendance, and your team’s if you manage people');
+      staff = [e];
+    } else {
+      staff = (await registerScope(auth, last)).concat(); // everyone employed at some point this month
+      const extra = isAdmin(auth) ? await db.all('SELECT * FROM employees WHERE workspace_id = ? AND end_date >= ? AND end_date < ?', auth.workspaceId, first, last) : [];
+      for (const e of extra) if (!staff.some((s) => s.id === e.id)) staff.push(e);
+      staff = staff.filter((e) => !e.start_date || e.start_date <= last);
+    }
+    const rows = await summarize(auth.workspaceId, staff, first, last, settings);
+    if (q.format === 'csv') {
+      const hours = (n: number) => (n / 60).toFixed(2);
+      const lines = [
+        ['Name', 'Department', 'Job title', 'Scheduled days', 'Days present', 'Days late', 'Minutes late', 'Left early (days)', 'Absent days', 'Leave days', 'Hours worked', 'Overtime hours', 'Missed clock-outs'],
+        ...rows.map((r) => [r.employee.name, r.employee.department, r.employee.job_title, r.totals.scheduled_days, r.totals.present_days, r.totals.late_days, r.totals.late_minutes, r.totals.early_days, r.totals.absent_days, r.totals.leave_days, hours(r.totals.worked_minutes), hours(r.totals.overtime_minutes), r.totals.missing_outs]),
+      ];
+      await audit(ctx, auth.workspaceId, auth.userId, 'hr.attendance_exported', 'workspace', auth.workspaceId, { month, people: rows.length });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.csv"`);
+      return res.send(lines.map((l) => l.map((c) => csvCell(String(c))).join(',')).join('\r\n'));
+    }
+    res.json({ month, first, last, timezone: settings.timezone, people: rows });
+  });
+
+  /** The sessions behind one person's day, for the correction panel. */
+  r.get('/hr/attendance/sessions', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const q = parse(z.object({ employeeId: z.string(), date: z.string().regex(DAY) }), req.query);
+    const e = await loadEmployee(auth, q.employeeId);
+    if (!(await canSee(auth, e))) throw forbidden('You can’t see this person’s attendance');
+    res.json((await db.all('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ? ORDER BY clock_in', e.id, q.date)).map(serializeSession));
+  });
+
+  const Correction = z.object({
+    date: z.string().regex(DAY),
+    start: z.string().regex(HHMM, 'Use a time like 09:00'),
+    end: z.string().regex(HHMM, 'Use a time like 17:30').nullable().default(null),
+    note: z.string().trim().min(1, 'Say why this is being corrected').max(300),
+  });
+  /** Turn a day and office-clock times into UTC moments; an end before the start runs past midnight. */
+  const toRange = (b: { date: string; start: string; end: string | null }, tz: string) => {
+    const clockIn = zonedToUtc(b.date, b.start, tz);
+    if (clockIn > now()) throw badRequest('That start time hasn’t happened yet');
+    if (b.end === null) return { clockIn, clockOut: null };
+    const clockOut = zonedToUtc(b.end > b.start ? b.date : addDays(b.date, 1), b.end, tz);
+    if (b.end === b.start) throw badRequest('The end has to be after the start');
+    if (clockOut > now()) throw badRequest('That end time hasn’t happened yet. Leave it empty while they’re still at work.');
+    return { clockIn, clockOut };
+  };
+  const checkOverlap = async (employeeId: string, clockIn: string, clockOut: string | null, self?: string) => {
+    const others = await db.all('SELECT * FROM attendance WHERE employee_id = ? AND id != ?', employeeId, self ?? '');
+    const endA = clockOut ?? '9999';
+    for (const o of others) {
+      const endB = o.clock_out ?? '9999';
+      if (o.clock_in < endA && clockIn < endB) throw badRequest('This overlaps another time on their record. Change or delete that one first.');
+    }
+  };
+  const tellThem = async (auth: Auth, e: Row, title: string) => {
+    if (e.user_id && e.user_id !== auth.userId) await notify(ctx, auth.workspaceId, { userId: e.user_id, kind: 'hr', title, link: '/hr', actorId: auth.userId });
+  };
+
+  r.post('/hr/attendance', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const b = parse(Correction.extend({ employeeId: z.string() }), req.body);
+    const e = await loadEmployee(auth, b.employeeId);
+    if (!(await canCorrect(auth, e))) throw forbidden('Only an admin or this person’s manager can add time for them');
+    const settings = await settingsOf(auth.workspaceId);
+    const { clockIn, clockOut } = toRange(b, settings.timezone);
+    await checkOverlap(e.id, clockIn, clockOut);
+    const id = newId();
+    await db.insert('attendance', { id, workspace_id: auth.workspaceId, employee_id: e.id, work_date: b.date, clock_in: clockIn, clock_out: clockOut, source: 'admin', note: b.note, edited_by: auth.userId, created_at: now(), updated_at: now() });
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.attendance_added', 'employee', e.id, { name: e.name, date: b.date, start: b.start, end: b.end, note: b.note });
+    await tellThem(auth, e, `Time was added to your attendance for ${b.date}`);
+    await changed(auth.workspaceId);
+    res.status(201).json(serializeSession((await db.get('SELECT * FROM attendance WHERE id = ?', id))!));
+  });
+
+  const loadSession = async (auth: Auth, id: string) => {
+    const x = await db.get('SELECT * FROM attendance WHERE id = ? AND workspace_id = ?', id, auth.workspaceId);
+    if (!x) throw notFound('Attendance record');
+    const e = (await db.get('SELECT * FROM employees WHERE id = ?', x.employee_id))!;
+    if (!(await canCorrect(auth, e))) throw forbidden('Only an admin or this person’s manager can correct their attendance');
+    return { x, e };
+  };
+
+  r.patch('/hr/attendance/:id', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const { x, e } = await loadSession(auth, req.params.id);
+    const b = parsePatch(Correction.partial().required({ note: true }), req.body);
+    const settings = await settingsOf(auth.workspaceId);
+    const label = (iso: string | null) => (iso ? wallClockLabel(iso, settings.timezone) : null);
+    const next = {
+      date: b.date ?? x.work_date,
+      start: b.start ?? label(x.clock_in)!,
+      end: b.end !== undefined ? b.end : label(x.clock_out),
+    };
+    const { clockIn, clockOut } = toRange(next, settings.timezone);
+    await checkOverlap(e.id, clockIn, clockOut, x.id);
+    await db.update('attendance', x.id, { work_date: next.date, clock_in: clockIn, clock_out: clockOut, note: b.note, edited_by: auth.userId, updated_at: now() });
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.attendance_corrected', 'employee', e.id, {
+      name: e.name,
+      before: { date: x.work_date, start: label(x.clock_in), end: label(x.clock_out) },
+      after: next,
+      note: b.note,
+    });
+    await tellThem(auth, e, `Your attendance for ${next.date} was corrected`);
+    await changed(auth.workspaceId);
+    res.json(serializeSession((await db.get('SELECT * FROM attendance WHERE id = ?', x.id))!));
+  });
+
+  r.delete('/hr/attendance/:id', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const { x, e } = await loadSession(auth, req.params.id);
+    const { note } = parse(z.object({ note: z.string().trim().min(1, 'Say why this is being removed').max(300) }), req.body ?? {});
+    await db.run('DELETE FROM attendance WHERE id = ?', x.id);
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.attendance_deleted', 'employee', e.id, { name: e.name, date: x.work_date, clock_in: x.clock_in, clock_out: x.clock_out, note });
+    await tellThem(auth, e, `Time was removed from your attendance for ${x.work_date}`);
+    await changed(auth.workspaceId);
+    res.json({ ok: true });
+  });
+
+  // ----- Public holidays and the HR clock -----
+
+  r.get('/hr/holidays', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const { year } = parse(z.object({ year: z.string().regex(/^\d{4}$/).optional() }), req.query);
+    const y = year ?? new Date().getUTCFullYear().toString();
+    res.json(await db.all('SELECT id, date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ? ORDER BY date', auth.workspaceId, `${y}-01-01`, `${y}-12-31`));
+  });
+
+  r.post('/hr/holidays', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    if (!isAdmin(auth)) throw forbidden('Only admins and owners can change public holidays');
+    const b = parse(z.object({ date: z.string().regex(DAY), name: z.string().trim().min(1).max(120) }), req.body);
+    if (await db.get('SELECT 1 FROM holidays WHERE workspace_id = ? AND date = ?', auth.workspaceId, b.date)) throw badRequest('There’s already a holiday on that day');
+    const id = newId();
+    await db.insert('holidays', { id, workspace_id: auth.workspaceId, date: b.date, name: b.name });
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.holiday_added', 'holiday', id, b);
+    await changed(auth.workspaceId);
+    res.status(201).json({ id, ...b });
+  });
+
+  r.delete('/hr/holidays/:id', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    if (!isAdmin(auth)) throw forbidden('Only admins and owners can change public holidays');
+    const h = await db.get('SELECT * FROM holidays WHERE id = ? AND workspace_id = ?', req.params.id, auth.workspaceId);
+    if (!h) throw notFound('Holiday');
+    await db.run('DELETE FROM holidays WHERE id = ?', h.id);
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.holiday_removed', 'holiday', h.id, { date: h.date, name: h.name });
+    await changed(auth.workspaceId);
+    res.json({ ok: true });
+  });
+
+  r.get('/hr/settings', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const s = await settingsOf(auth.workspaceId);
+    res.json({ timezone: s.timezone, grace_minutes: s.grace });
+  });
+
+  r.patch('/hr/settings', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    if (!isAdmin(auth)) throw forbidden('Only admins and owners can change HR settings');
+    const b = parsePatch(z.object({ timezone: z.string().max(64), graceMinutes: z.number().int().min(0).max(120) }).partial(), req.body);
+    if (b.timezone !== undefined && !validTimeZone(b.timezone)) throw badRequest('That isn’t a time zone we know. Try one like Africa/Monrovia.');
+    await db.update('workspaces', auth.workspaceId, { hr_timezone: b.timezone, hr_grace_minutes: b.graceMinutes });
+    await audit(ctx, auth.workspaceId, auth.userId, 'hr.settings_changed', 'workspace', auth.workspaceId, b);
+    await changed(auth.workspaceId);
+    const s = await settingsOf(auth.workspaceId);
+    res.json({ timezone: s.timezone, grace_minutes: s.grace });
+  });
+
+  return r;
+}
+
+export const hashPin = (pin: string) => hashPassword(pin);
+
+/**
+ * Background check: anyone still clocked in two hours after their day should have ended gets one
+ * reminder, so a forgotten clock-out is fixed the same day rather than at the end of the month.
+ */
+export async function remindForgottenClockOuts(ctx: Ctx) {
+  const rows = await ctx.db.all(
+    `SELECT a.id, a.workspace_id, a.work_date, a.clock_in, e.user_id, e.name, e.schedule_end, e.schedule_start, w.hr_timezone
+       FROM attendance a JOIN employees e ON e.id = a.employee_id JOIN workspaces w ON w.id = a.workspace_id
+      WHERE a.clock_out IS NULL AND a.reminded_at IS NULL AND a.clock_in < ?`,
+    new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+  );
+  for (const x of rows) {
+    const tz = validTimeZone(String(x.hr_timezone)) ? String(x.hr_timezone) : 'UTC';
+    const s = scheduleOf(x);
+    const endDay = toMinutes(s.end) > toMinutes(s.start) ? x.work_date : addDays(x.work_date, 1);
+    const due = Date.parse(zonedToUtc(endDay, s.end, tz)) + 2 * 60 * 60_000;
+    if (Date.now() < Math.max(due, Date.parse(x.clock_in) + 2 * 60 * 60_000)) continue;
+    await ctx.db.update('attendance', x.id, { reminded_at: now() });
+    if (x.user_id) {
+      await notify(ctx, x.workspace_id, { userId: x.user_id, kind: 'hr', title: 'You’re still clocked in', body: 'Clock out in HR if you’ve finished for the day.', link: '/hr' });
+    }
+  }
+}

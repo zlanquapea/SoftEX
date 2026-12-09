@@ -5,19 +5,24 @@ import type { Row } from '../db.js';
 import { audit, authOf, notify, type Ctx } from '../context.js';
 import { badRequest, forbidden, newId, notFound, now, parse, parsePatch, today } from '../util.js';
 import { disabledApps, requireApp } from './apps.js';
+import { hashPin, scheduleOf, weakPin } from './attendance.js';
+import { HHMM } from '../hrtime.js';
 
 export const LEAVE_KINDS = ['annual', 'sick', 'unpaid', 'parental', 'other'] as const;
 const EMPLOYMENT = ['full_time', 'part_time', 'contract', 'intern'] as const;
 const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const Cents = z.number().int().min(0).max(1e12);
 
-/** Working days (Monday to Friday) from start to end, both included. */
-export function workingDays(start: string, end: string) {
+/**
+ * Working days from start to end, both included: the person's own work days (Monday to Friday
+ * unless their schedule says otherwise), leaving out public holidays.
+ */
+export function workingDays(start: string, end: string, workDays: number[] = [1, 2, 3, 4, 5], holidays: Set<string> = new Set()) {
   let n = 0;
-  for (let d = new Date(`${start}T00:00:00Z`); d <= new Date(`${end}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
-    const day = d.getUTCDay();
-    if (day !== 0 && day !== 6) n++;
-    if (n > 400) break;
+  let seen = 0;
+  for (let d = new Date(`${start}T00:00:00Z`); d <= new Date(`${end}T00:00:00Z`) && seen < 800; d.setUTCDate(d.getUTCDate() + 1), seen++) {
+    const iso = d.toISOString().slice(0, 10);
+    if (workDays.includes(d.getUTCDay()) && !holidays.has(iso)) n++;
   }
   return n;
 }
@@ -44,6 +49,11 @@ const EmployeeInput = z.object({
   paymentDetails: z.string().trim().max(1000).default(''),
   emergencyContact: z.string().trim().max(500).default(''),
   notes: z.string().trim().max(5000).default(''),
+  scheduleStart: z.string().regex(HHMM, 'Use a time like 09:00').default('09:00'),
+  scheduleEnd: z.string().regex(HHMM, 'Use a time like 17:00').default('17:00'),
+  workDays: z.array(z.number().int().min(0).max(6)).min(1, 'Pick at least one work day').max(7).default([1, 2, 3, 4, 5]),
+  /** Set or replace the kiosk PIN; null removes it. Stored only as a hash. */
+  kioskPin: z.string().regex(/^\d{4,8}$/, 'A PIN is 4 to 8 digits').nullish(),
 });
 
 /**
@@ -87,7 +97,10 @@ export function hrRouter(ctx: Ctx) {
     end_date: e.end_date,
     active: !e.end_date || e.end_date >= today(),
     annual_leave_days: Number(e.annual_leave_days),
-    ...(full ? { salary_cents: Number(e.salary_cents), payment_details: e.payment_details, emergency_contact: e.emergency_contact, notes: e.notes } : {}),
+    schedule_start: scheduleOf(e).start,
+    schedule_end: scheduleOf(e).end,
+    work_days: scheduleOf(e).days,
+    ...(full ? { salary_cents: Number(e.salary_cents), payment_details: e.payment_details, emergency_contact: e.emergency_contact, notes: e.notes, has_kiosk_pin: !!e.kiosk_pin_hash } : {}),
   });
   const nameMap = async (workspaceId: string) => new Map((await db.all('SELECT id, name FROM employees WHERE workspace_id = ?', workspaceId)).map((e) => [e.id, e.name as string]));
 
@@ -147,6 +160,8 @@ export function hrRouter(ctx: Ctx) {
     await guard(auth);
     adminOnly(auth);
     const b = parse(EmployeeInput, req.body);
+    if (b.kioskPin && weakPin(b.kioskPin)) throw badRequest('That PIN is too easy to guess. Avoid repeated digits and runs like 1234.');
+    if (b.scheduleStart === b.scheduleEnd) throw badRequest('The working day has to end at a different time from when it starts');
     await checkLinks(auth, b);
     if (b.endDate && b.startDate && b.endDate < b.startDate) throw badRequest('The end date can’t be before the start date');
     const id = newId();
@@ -168,6 +183,10 @@ export function hrRouter(ctx: Ctx) {
       payment_details: b.paymentDetails,
       emergency_contact: b.emergencyContact,
       notes: b.notes,
+      schedule_start: b.scheduleStart,
+      schedule_end: b.scheduleEnd,
+      work_days: [...new Set(b.workDays)].sort().join(','),
+      kiosk_pin_hash: b.kioskPin ? hashPin(b.kioskPin) : null,
       created_at: now(),
       updated_at: now(),
     });
@@ -202,6 +221,8 @@ export function hrRouter(ctx: Ctx) {
     adminOnly(auth);
     const e = (await loadEmployee(auth, req.params.id))!;
     const b = parsePatch(EmployeeInput.partial(), req.body);
+    if (b.kioskPin && weakPin(b.kioskPin)) throw badRequest('That PIN is too easy to guess. Avoid repeated digits and runs like 1234.');
+    if ((b.scheduleStart ?? scheduleOf(e).start) === (b.scheduleEnd ?? scheduleOf(e).end)) throw badRequest('The working day has to end at a different time from when it starts');
     await checkLinks(auth, b, e.id);
     const start = b.startDate !== undefined ? b.startDate : e.start_date;
     const end = b.endDate !== undefined ? b.endDate : e.end_date;
@@ -222,8 +243,13 @@ export function hrRouter(ctx: Ctx) {
       payment_details: b.paymentDetails,
       emergency_contact: b.emergencyContact,
       notes: b.notes,
+      schedule_start: b.scheduleStart,
+      schedule_end: b.scheduleEnd,
+      work_days: b.workDays ? [...new Set(b.workDays)].sort().join(',') : undefined,
+      kiosk_pin_hash: b.kioskPin === undefined ? undefined : b.kioskPin ? hashPin(b.kioskPin) : null,
       updated_at: now(),
     });
+    if (b.kioskPin !== undefined) await audit(ctx, auth.workspaceId, auth.userId, b.kioskPin ? 'hr.kiosk_pin_set' : 'hr.kiosk_pin_removed', 'employee', e.id, { name: e.name });
     if (b.salaryCents !== undefined && b.salaryCents !== Number(e.salary_cents)) {
       await audit(ctx, auth.workspaceId, auth.userId, 'hr.salary_changed', 'employee', e.id, { name: e.name });
     }
@@ -279,6 +305,24 @@ export function hrRouter(ctx: Ctx) {
     res.json(rows.map((l) => ({ ...serializeLeave(l), employee_name: l.employee_name })));
   });
 
+  /** Days of leave a span costs this person: their work days, without public holidays. */
+  const leaveLength = async (auth: Auth, e: Row, start: string, end: string) => {
+    const holidays = new Set((await db.all('SELECT date FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ?', auth.workspaceId, start, end)).map((h) => h.date as string));
+    return workingDays(start, end, scheduleOf(e).days, holidays);
+  };
+
+  /** How many days of leave a span would use, so the form can say before anyone asks. */
+  r.get('/hr/leave/days', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const q = parse(z.object({ start: DateStr, end: DateStr, employeeId: z.string().optional() }), req.query);
+    const e = q.employeeId ? (await loadEmployee(auth, q.employeeId))! : await myEmployee(auth);
+    if (!e) return res.json({ days: workingDays(q.start, q.end) });
+    if (q.end < q.start) return res.json({ days: 0 });
+    const holidays = await db.all('SELECT date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ? ORDER BY date', auth.workspaceId, q.start, q.end);
+    res.json({ days: await leaveLength(auth, e, q.start, q.end), holidays });
+  });
+
   /** Who is away when (approved leave only): names and dates, never the kind of leave or the reason. */
   r.get('/hr/away', async (req, res) => {
     const auth = authOf(req);
@@ -305,8 +349,8 @@ export function hrRouter(ctx: Ctx) {
     if (!employee) throw badRequest('Your account isn’t linked to an employee record yet. Ask an admin to add you in HR.');
     if (employee.id !== me?.id) adminOnly(auth);
     if (b.endDate < b.startDate) throw badRequest('The last day can’t be before the first');
-    const days = workingDays(b.startDate, b.endDate);
-    if (!days) throw badRequest('Those dates are all on a weekend');
+    const days = await leaveLength(auth, employee, b.startDate, b.endDate);
+    if (!days) throw badRequest('Those dates are all days off or public holidays');
     if (days > 260) throw badRequest('That’s more than a year of working days');
     const overlap = await db.get("SELECT 1 FROM leave_requests WHERE employee_id = ? AND status IN ('pending','approved') AND start_date <= ? AND end_date >= ?", employee.id, b.endDate, b.startDate);
     if (overlap) throw badRequest('This overlaps leave that’s already booked');

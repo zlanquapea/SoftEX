@@ -1243,6 +1243,34 @@ CREATE TABLE IF NOT EXISTS purchase_order_lines (
   unit_cost_cents INTEGER NOT NULL,
   position INTEGER NOT NULL DEFAULT 0
 );
+
+-- ===== HR: time and attendance =====
+-- One row per stretch of work: clocked in, and (once they leave) clocked out. work_date is the
+-- day it started on in the workspace's HR time zone, so a day's register is one indexed lookup.
+CREATE TABLE IF NOT EXISTS attendance (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  work_date TEXT NOT NULL,
+  clock_in TEXT NOT NULL,
+  clock_out TEXT,
+  source TEXT NOT NULL DEFAULT 'self',
+  note TEXT NOT NULL DEFAULT '',
+  edited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reminded_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attendance_ws_day ON attendance(workspace_id, work_date);
+CREATE INDEX IF NOT EXISTS idx_attendance_employee ON attendance(employee_id, clock_in);
+
+CREATE TABLE IF NOT EXISTS holidays (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (workspace_id, date)
+);
 `;
 
 /**
@@ -1320,6 +1348,13 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   // Repeating tasks: the last day a repeat may fall on (null repeats until stopped), and the occurrence it followed.
   ['tasks', 'recurrence_until', 'TEXT'],
   ['tasks', 'recurs_from', 'TEXT'],
+  // HR time and attendance: each person's working hours and kiosk PIN (hashed), and the workspace's HR clock.
+  ['employees', 'schedule_start', "TEXT NOT NULL DEFAULT '09:00'"],
+  ['employees', 'schedule_end', "TEXT NOT NULL DEFAULT '17:00'"],
+  ['employees', 'work_days', "TEXT NOT NULL DEFAULT '1,2,3,4,5'"],
+  ['employees', 'kiosk_pin_hash', 'TEXT'],
+  ['workspaces', 'hr_timezone', "TEXT NOT NULL DEFAULT 'UTC'"],
+  ['workspaces', 'hr_grace_minutes', 'INTEGER NOT NULL DEFAULT 10'],
   // A forward is a copy: what the original said, who wrote it and when, frozen at the time it was forwarded.
   ['messages', 'forward_snapshot', 'TEXT'],
   // The sender's own id for a message, so a retried send after a lost response doesn't post it twice.

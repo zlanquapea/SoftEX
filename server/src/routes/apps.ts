@@ -101,6 +101,15 @@ export function appsRouter(ctx: Ctx) {
             auth.userId,
           ),
       low_stock: await n('SELECT COUNT(*) AS n FROM products WHERE workspace_id = ? AND archived_at IS NULL AND reorder_level > 0 AND quantity <= reorder_level', auth.workspaceId),
+      // When you clocked in (if you're at work right now), for the HR tile.
+      clocked_in_since:
+        ((await ctx.db.get(
+          `SELECT a.clock_in FROM attendance a JOIN employees e ON e.id = a.employee_id
+            WHERE e.workspace_id = ? AND e.user_id = ? AND a.clock_out IS NULL AND a.clock_in > ? ORDER BY a.clock_in DESC`,
+          auth.workspaceId,
+          auth.userId,
+          new Date(Date.now() - 16 * 60 * 60_000).toISOString(),
+        ))?.clock_in as string | undefined) ?? null,
       invoices_overdue: isAdmin(auth)
         ? await n(`SELECT COUNT(*) AS n FROM invoices WHERE workspace_id = ? AND status = 'sent' AND paid_cents < total_cents AND due_date < ?`, auth.workspaceId, t0)
         : 0,

@@ -26,6 +26,7 @@ export interface AppStatus {
   posts_to_review?: number;
   invoices_overdue?: number;
   leave_to_decide?: number;
+  clocked_in_since?: string | null;
   low_stock?: number;
 }
 
@@ -69,8 +70,12 @@ export function appStatus(app: AppDef, s: AppStatus | undefined): { count: numbe
       return n(s.posts_to_review ?? 0, 'post to review', 'posts to review', 'to review', 'urgent');
     case 'accounting':
       return n(s.invoices_overdue ?? 0, 'overdue invoice', 'overdue invoices', 'overdue', 'urgent');
-    case 'hr':
-      return n(s.leave_to_decide ?? 0, 'leave request to decide', 'leave requests to decide', 'to decide', 'urgent');
+    case 'hr': {
+      const decide = n(s.leave_to_decide ?? 0, 'leave request to decide', 'leave requests to decide', 'to decide', 'urgent');
+      if (decide || !s.clocked_in_since) return decide;
+      const since = new Date(s.clocked_in_since).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      return { count: 0, line: `Clocked in since ${since}`, short: 'Clocked in', tone: 'normal' };
+    }
     case 'inventory':
       return n(s.low_stock ?? 0, 'product running low', 'products running low', 'running low', 'urgent');
     case 'timesheet':

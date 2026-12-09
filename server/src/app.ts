@@ -41,6 +41,7 @@ import { accountingRouter } from './routes/accounting.js';
 import { socialRouter } from './routes/social.js';
 import { hrRouter } from './routes/hr.js';
 import { inventoryRouter } from './routes/inventory.js';
+import { attendanceRouter } from './routes/attendance.js';
 import { knowledgeRouter } from './routes/knowledge.js';
 import { calendarFeedRouter, meetingsRouter } from './routes/meetings.js';
 import { projectsRouter } from './routes/projects.js';
@@ -238,6 +239,7 @@ export function createApp(options: AppOptions = {}): SoftexApp {
   api.use(accountingRouter(ctx));
   api.use(socialRouter(ctx));
   api.use(hrRouter(ctx));
+  api.use(attendanceRouter(ctx));
   api.use(inventoryRouter(ctx));
   api.use(channelsRouter(ctx));
   api.use(projectsRouter(ctx));

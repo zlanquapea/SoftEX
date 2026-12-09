@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+import { addDays, localDay, weekday, zonedToUtc } from './hrtime.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.SOFTEX_DATA_DIR ?? join(resolve(here, '..'), 'data');
@@ -348,7 +349,65 @@ const hrMaya = await ledger('Maya Singh', maya.id, { jobTitle: 'Brand Lead', dep
 await ledger('Leo Ramos', leo.id, { jobTitle: 'Operations Manager', department: 'Operations', managerId: hrAlex.id, salaryCents: 300_000, startDate: day(-500) });
 await ledger('Jordan Wells', jordan.id, { jobTitle: 'Product Designer', department: 'Design', managerId: hrMaya.id, salaryCents: 260_000, startDate: day(-300) });
 await ledger('Nina Kaur', nina.id, { jobTitle: 'User Researcher', department: 'Research', managerId: hrMaya.id, salaryCents: 240_000, startDate: day(-200) });
-await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', employmentType: 'part_time', salaryCents: 90_000, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456' });
+const hrLeo = (await alex.get<any[]>('/hr/employees')).find((e) => e.name === 'Leo Ramos');
+const hrJoseph = await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', salaryCents: 90_000, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456', scheduleStart: '07:00', scheduleEnd: '13:00', workDays: [1, 2, 3, 4, 5, 6], kioskPin: '4826' });
+
+// Time and attendance: the office clock, Liberia's public holidays, and two weeks of clocking in and out.
+await alex.patch('/hr/settings', { timezone: 'Africa/Monrovia', graceMinutes: 10 });
+const year = new Date().getUTCFullYear();
+for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces Day'], ['03-12', 'Decoration Day'], ['03-15', 'J. J. Roberts’ Birthday'], ['04-10', 'Fast and Prayer Day'], ['05-14', 'National Unification Day'], ['07-26', 'Independence Day'], ['08-24', 'Flag Day'], ['11-06', 'Thanksgiving Day'], ['11-29', 'President Tubman’s Birthday'], ['12-25', 'Christmas Day']] as const) {
+  await alex.post('/hr/holidays', { date: `${year}-${md}`, name });
+}
+{
+  const tz = 'Africa/Monrovia';
+  const today = localDay(Date.now(), tz);
+  const holidays = new Set((await alex.get<{ date: string }[]>(`/hr/holidays?year=${year}`)).map((h) => h.date));
+  const staff = (await ctx.db.all("SELECT * FROM employees WHERE workspace_id = (SELECT id FROM workspaces WHERE name = 'Acme Studio')")) as Record<string, string>[];
+  let seed = 7;
+  const jitter = (spread: number) => ((seed = (seed * 9301 + 49297) % 233280) / 233280) * spread;
+  const hhmm = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(Math.round(minutes) % 60).padStart(2, '0')}`;
+  const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const at = (d: string, minutes: number) => zonedToUtc(d, hhmm(minutes), tz);
+  const add = (e: Record<string, string>, d: string, inAt: string, outAt: string | null, source = 'self', note = '') =>
+    ctx.db.insert('attendance', { id: crypto.randomUUID(), workspace_id: e.workspace_id, employee_id: e.id, work_date: d, clock_in: inAt, clock_out: outAt, source, note, created_at: inAt, updated_at: outAt ?? inAt });
+  for (const e of staff) {
+    const days = e.work_days.split(',').map(Number);
+    const start = toMin(e.schedule_start);
+    const end = toMin(e.schedule_end);
+    for (let back = 14; back >= 0; back--) {
+      const d = addDays(today, -back);
+      if (!days.includes(weekday(d)) || holidays.has(d) || (e.start_date && e.start_date > d)) continue;
+      // Mostly on time, now and then late; a lunch break for full days.
+      const lateDay = jitter(1) < 0.18;
+      const inMin = start - 12 + jitter(lateDay ? 50 : 20);
+      const outMin = end - 5 + jitter(70);
+      const inAt = at(d, inMin);
+      if (Date.parse(inAt) > Date.now()) continue;
+      const source = e.user_id ? 'self' : 'kiosk';
+      if (back === 0) {
+        // Today: Jordan is at a client meeting off-site; anyone whose day is over has gone home (except Leo, working late).
+        if (e.name === 'Jordan Wells') continue;
+        const outAt = at(d, outMin);
+        await add(e, d, inAt, Date.parse(outAt) < Date.now() && e.name !== 'Leo Ramos' ? outAt : null, source);
+        continue;
+      }
+      if (back === 1 && e.name === 'Leo Ramos') {
+        await add(e, d, inAt, null, source); // forgot to clock out yesterday
+        continue;
+      }
+      if (end - start >= 7 * 60) {
+        await add(e, d, inAt, at(d, start + 4 * 60 - 10 + jitter(30)), source);
+        await add(e, d, at(d, start + 5 * 60 - 15 + jitter(20)), at(d, outMin), source);
+      } else await add(e, d, inAt, at(d, outMin), source);
+    }
+  }
+  void hrJoseph;
+  // Everyone gets a kiosk PIN so the shared-device kiosk works in the demo.
+  for (const [name, pin] of [['Alex Parker', '4071'], ['Maya Singh', '5193'], ['Leo Ramos', '6482'], ['Jordan Wells', '7305'], ['Nina Kaur', '8264']]) {
+    const e = staff.find((x) => x.name === name);
+    if (e) await alex.patch(`/hr/employees/${e.id}`, { kioskPin: pin });
+  }
+}
 const leaveStart = (() => {
   const d = new Date(Date.now() + 21 * 86_400_000);
   d.setUTCDate(d.getUTCDate() + ((8 - d.getUTCDay()) % 7));
@@ -383,4 +442,6 @@ Sign in with any of these accounts (password: ${PASSWORD}):
   jordan@acme.test  Member
   nina@acme.test    Member
   casey@northwind.test  Guest (sees only #client-northwind)
+
+HR kiosk PINs (/hr/kiosk): Alex 4071, Maya 5193, Leo 6482, Jordan 7305, Nina 8264, Joseph Flomo (no account) 4826
 `);
