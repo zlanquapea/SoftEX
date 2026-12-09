@@ -6,6 +6,7 @@ import { useApi, useDebounced } from '../hooks';
 import { useRecentPlaces } from '../recent';
 import { effectiveTheme, getTheme, setTheme } from '../theme';
 import { useShell } from './Layout';
+import { appForPath, visibleApps } from '../apps';
 import { GO_TO } from './Shortcuts';
 import { usePeople, useSession } from '../session';
 import { useAiEnabled } from './Ai';
@@ -202,7 +203,15 @@ export function SearchDialog({ open, initial, initialChannel, onClose }: { open:
     { id: 'focus-60', label: 'Focus for 1 hour', icon: 'clock', words: 'do not disturb dnd quiet', run: () => focusFor(60) },
     { id: 'theme', label: dark ? 'Switch to light mode' : 'Switch to dark mode', icon: dark ? 'sun' : 'moon', words: 'theme appearance', run: () => setTheme(dark ? 'light' : 'dark') },
     { id: 'shortcuts', label: 'Keyboard shortcuts', icon: 'help', hint: '?', words: 'keys help', run: () => (onClose(), window.dispatchEvent(new Event('kuu:shortcuts'))) },
-    ...GO_TO.map((g) => ({ id: `go-${g.path}`, label: `Go to ${g.label}`, icon: 'arrow', hint: `G ${g.key.toUpperCase()}`, run: () => go(g.path) })),
+    ...GO_TO.filter((g) => {
+      const app = appForPath(g.path);
+      return !app || app.core || !(me?.workspace.disabled_apps ?? []).includes(app.id);
+    }).map((g) => ({ id: `go-${g.path}`, label: `Go to ${g.label}`, icon: 'arrow', hint: `G ${g.key.toUpperCase()}`, run: () => go(g.path) })),
+    { id: 'apps', label: 'All apps', icon: 'apps', hint: 'Alt A', words: 'launcher app switcher modules', run: () => go('/apps') },
+    // Every app by name ("Open Approvals"), including ones without a shortcut.
+    ...(me ? visibleApps(me) : [])
+      .filter((a) => !GO_TO.some((g) => g.path === a.path))
+      .map((a) => ({ id: `app-${a.id}`, label: `Open ${a.name}`, icon: a.icon, words: `app ${a.description} ${a.keywords ?? ''}`, run: () => go(a.path) })),
   ];
   const needle = q.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(needle);

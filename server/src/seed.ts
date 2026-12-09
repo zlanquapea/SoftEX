@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+import { addDays, localDay, weekday, zonedToUtc } from './hrtime.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.SOFTEX_DATA_DIR ?? join(resolve(here, '..'), 'data');
@@ -293,6 +294,139 @@ await alex.post(`/goals/${researchGoal.id}/key-results`, { title: 'Customer inte
 await alex.post('/dashboards', { name: 'Leadership overview', description: 'Open work, overdue tasks and progress across every project.' });
 await maya.c.post('/boards', { title: 'Q4 launch brainstorm', projectId: brand.id });
 
+// Business apps: a sales pipeline, the books, and a content calendar.
+const northwind = await alex.post('/crm/companies', { name: 'Northwind Traders', industry: 'Retail', website: 'https://northwind.example', phone: '+231 77 000 0101', address: 'Broad Street, Monrovia' });
+const lonestar = await alex.post('/crm/companies', { name: 'Lonestar Logistics', industry: 'Transport', address: 'Freeport of Monrovia' });
+const harbor = await alex.post('/crm/companies', { name: 'Harbor Health Clinic', industry: 'Healthcare' });
+const casey = await alex.post('/crm/contacts', { name: 'Casey Morgan', title: 'Marketing Director', email: 'casey@northwind.example', companyId: northwind.id });
+const kemah = await alex.post('/crm/contacts', { name: 'Kemah Tarr', title: 'Operations Manager', email: 'kemah@lonestar.example', phone: '+231 88 555 0142', companyId: lonestar.id });
+await alex.post('/crm/contacts', { name: 'Dr. Ama Sirleaf', title: 'Director', email: 'ama@harbor.example', companyId: harbor.id });
+const rebrand = await alex.post('/crm/deals', { title: 'Northwind brand refresh', contactId: casey.id, valueCents: 1_850_000, stage: 'proposal', expectedClose: day(9) });
+await alex.post('/crm/deals', { title: 'Fleet tracking app', contactId: kemah.id, valueCents: 4_200_000, stage: 'negotiation', expectedClose: day(4) });
+await alex.post('/crm/deals', { title: 'Patient booking site', companyId: harbor.id, valueCents: 950_000, stage: 'qualified', expectedClose: day(25) });
+await alex.post('/crm/deals', { title: 'Lonestar driver training videos', companyId: lonestar.id, valueCents: 600_000, stage: 'lead' });
+await alex.post('/crm/deals', { title: 'Northwind holiday campaign', companyId: northwind.id, valueCents: 1_200_000, stage: 'won' });
+await alex.post('/crm/activities', { dealId: rebrand.id, kind: 'meeting', body: 'Walked Casey through the moodboards. They want a second option with warmer colours.' });
+await alex.post('/crm/activities', { dealId: rebrand.id, kind: 'email', body: 'Sent the revised proposal with two design directions.' });
+
+await alex.patch('/accounting/settings', { invoiceFooter: 'Pay by bank transfer to Acme Studio, Ecobank Liberia 0011-2233-44, or Orange Money 0770 000 000.\nThank you for your business!' });
+const deposit = await alex.post('/accounting/invoices', {
+  companyId: northwind.id,
+  issueDate: day(-20),
+  dueDate: day(10),
+  taxPercent: 10,
+  notes: 'Deposit for the holiday campaign.',
+  lines: [{ description: 'Campaign concept and strategy', quantity: 1, unitCents: 400_000 }, { description: 'Social media assets (set of 12)', quantity: 12, unitCents: 25_000 }],
+});
+await alex.patch(`/accounting/invoices/${deposit.id}`, { status: 'sent' });
+await alex.post(`/accounting/invoices/${deposit.id}/payments`, { amountCents: 300_000, paidOn: day(-5), method: 'Bank transfer' });
+const late = await alex.post('/accounting/invoices', { companyId: lonestar.id, issueDate: day(-45), dueDate: day(-15), lines: [{ description: 'Discovery workshop', quantity: 2, unitCents: 150_000 }] });
+await alex.patch(`/accounting/invoices/${late.id}`, { status: 'sent' });
+const paid = await alex.post('/accounting/invoices', { companyId: harbor.id, issueDate: day(-60), dueDate: day(-30), lines: [{ description: 'Website audit', quantity: 1, unitCents: 220_000 }] });
+await alex.patch(`/accounting/invoices/${paid.id}`, { status: 'sent' });
+await alex.post(`/accounting/invoices/${paid.id}/payments`, { amountCents: 220_000, paidOn: day(-32), method: 'Orange Money' });
+for (const [d, vendor, category, cents] of [[-28, 'Landlord', 'Rent', 180_000], [-21, 'Liberia Electricity Corporation', 'Utilities', 32_000], [-14, 'Figma', 'Software', 7_500], [-6, 'Monrovia Print Shop', 'Marketing', 45_000]] as const) {
+  await alex.post('/accounting/expenses', { spentOn: day(d), vendor, category, amountCents: cents });
+}
+
+const fb = await alex.post('/social/accounts', { network: 'facebook', handle: 'Acme Studio' });
+const ig = await alex.post('/social/accounts', { network: 'instagram', handle: '@acmestudio' });
+const li = await alex.post('/social/accounts', { network: 'linkedin', handle: 'Acme Studio' });
+const postAt = (days: number, hour: number) => {
+  const d = new Date(Date.now() + days * 86_400_000);
+  d.setUTCHours(hour, 0, 0, 0);
+  return d.toISOString();
+};
+const teaser = await maya.c.post('/social/posts', { body: 'Something new is coming to Acme Studio next week 👀 #rebrand', accountIds: [ig.id, fb.id], campaign: 'Rebrand', scheduledAt: postAt(2, 10) });
+await maya.c.post(`/social/posts/${teaser.id}/submit`, { approverId: me.user.id });
+await maya.c.post('/social/posts', { body: 'We’re hiring a product designer in Monrovia. Know someone great? Tell them about us.', accountIds: [li.id], campaign: 'Hiring', scheduledAt: postAt(5, 9) });
+await maya.c.post('/social/posts', { body: 'Behind the scenes: our team’s Friday design critique.', accountIds: [ig.id] });
+
+// HR: everyone on staff (one without a Küü account), a leave request waiting for Maya, and this month's payroll draft.
+const ledger = (name: string, userId: string | null, extra: Record<string, unknown>) => alex.post('/hr/employees', { name, userId, ...extra });
+const hrAlex = await ledger('Alex Parker', me.user.id, { jobTitle: 'Founder & CEO', department: 'Leadership', salaryCents: 450_000, startDate: day(-900) });
+const hrMaya = await ledger('Maya Singh', maya.id, { jobTitle: 'Brand Lead', department: 'Design', managerId: hrAlex.id, salaryCents: 320_000, startDate: day(-600), paymentDetails: 'Ecobank 0011-5566-77' });
+await ledger('Leo Ramos', leo.id, { jobTitle: 'Operations Manager', department: 'Operations', managerId: hrAlex.id, salaryCents: 300_000, startDate: day(-500) });
+await ledger('Jordan Wells', jordan.id, { jobTitle: 'Product Designer', department: 'Design', managerId: hrMaya.id, salaryCents: 260_000, startDate: day(-300) });
+await ledger('Nina Kaur', nina.id, { jobTitle: 'User Researcher', department: 'Research', managerId: hrMaya.id, salaryCents: 240_000, startDate: day(-200) });
+const hrLeo = (await alex.get<any[]>('/hr/employees')).find((e) => e.name === 'Leo Ramos');
+const hrJoseph = await ledger('Joseph Flomo', null, { jobTitle: 'Driver', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', payType: 'hourly', hourlyRateCents: 450, startDate: day(-120), phone: '+231 77 123 4567', paymentDetails: 'Orange Money 0770 123 456', scheduleStart: '07:00', scheduleEnd: '13:00', workDays: [1, 2, 3, 4, 5, 6], kioskPin: '4826' });
+await ledger('Esther Kollie', null, { jobTitle: 'Office Cleaner', department: 'Operations', managerId: hrLeo.id, employmentType: 'part_time', salaryCents: 60_000, startDate: day(-90), scheduleStart: '06:00', scheduleEnd: '12:00', kioskPin: '3917' });
+
+// Time and attendance: the office clock, Liberia's public holidays, and two weeks of clocking in and out.
+await alex.patch('/hr/settings', { timezone: 'Africa/Monrovia', graceMinutes: 10 });
+const year = new Date().getUTCFullYear();
+for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces Day'], ['03-12', 'Decoration Day'], ['03-15', 'J. J. Roberts’ Birthday'], ['04-10', 'Fast and Prayer Day'], ['05-14', 'National Unification Day'], ['07-26', 'Independence Day'], ['08-24', 'Flag Day'], ['11-06', 'Thanksgiving Day'], ['11-29', 'President Tubman’s Birthday'], ['12-25', 'Christmas Day']] as const) {
+  await alex.post('/hr/holidays', { date: `${year}-${md}`, name });
+}
+{
+  const tz = 'Africa/Monrovia';
+  const today = localDay(Date.now(), tz);
+  const holidays = new Set((await alex.get<{ date: string }[]>(`/hr/holidays?year=${year}`)).map((h) => h.date));
+  const staff = (await ctx.db.all("SELECT * FROM employees WHERE workspace_id = (SELECT id FROM workspaces WHERE name = 'Acme Studio')")) as Record<string, string>[];
+  let seed = 7;
+  const jitter = (spread: number) => ((seed = (seed * 9301 + 49297) % 233280) / 233280) * spread;
+  const hhmm = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(Math.round(minutes) % 60).padStart(2, '0')}`;
+  const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const at = (d: string, minutes: number) => zonedToUtc(d, hhmm(minutes), tz);
+  const add = (e: Record<string, string>, d: string, inAt: string, outAt: string | null, source = 'self', note = '') =>
+    ctx.db.insert('attendance', { id: crypto.randomUUID(), workspace_id: e.workspace_id, employee_id: e.id, work_date: d, clock_in: inAt, clock_out: outAt, source, note, created_at: inAt, updated_at: outAt ?? inAt });
+  for (const e of staff) {
+    const days = e.work_days.split(',').map(Number);
+    const start = toMin(e.schedule_start);
+    const end = toMin(e.schedule_end);
+    for (let back = 14; back >= 0; back--) {
+      const d = addDays(today, -back);
+      if (!days.includes(weekday(d)) || holidays.has(d) || (e.start_date && e.start_date > d)) continue;
+      // Mostly on time, now and then late; a lunch break for full days.
+      const lateDay = jitter(1) < 0.18;
+      const inMin = start - 12 + jitter(lateDay ? 50 : 20);
+      const outMin = end - 5 + jitter(70);
+      const inAt = at(d, inMin);
+      if (Date.parse(inAt) > Date.now()) continue;
+      const source = e.user_id ? 'self' : 'kiosk';
+      if (back === 0) {
+        // Today: Jordan is at a client meeting off-site; anyone whose day is over has gone home (except Leo, working late).
+        if (e.name === 'Jordan Wells') continue;
+        const outAt = at(d, outMin);
+        await add(e, d, inAt, Date.parse(outAt) < Date.now() && e.name !== 'Leo Ramos' ? outAt : null, source);
+        continue;
+      }
+      if (back === 1 && e.name === 'Leo Ramos') {
+        await add(e, d, inAt, null, source); // forgot to clock out yesterday
+        continue;
+      }
+      if (end - start >= 7 * 60) {
+        await add(e, d, inAt, at(d, start + 4 * 60 - 10 + jitter(30)), source);
+        await add(e, d, at(d, start + 5 * 60 - 15 + jitter(20)), at(d, outMin), source);
+      } else await add(e, d, inAt, at(d, outMin), source);
+    }
+  }
+  void hrJoseph;
+  // Everyone gets a kiosk PIN so the shared-device kiosk works in the demo.
+  for (const [name, pin] of [['Alex Parker', '4071'], ['Maya Singh', '5193'], ['Leo Ramos', '6482'], ['Jordan Wells', '7305'], ['Nina Kaur', '8264']]) {
+    const e = staff.find((x) => x.name === name);
+    if (e) await alex.patch(`/hr/employees/${e.id}`, { kioskPin: pin });
+  }
+}
+// This month's payroll draft, made after the attendance above so Joseph's hours are paid.
+await alex.post('/hr/payroll', { period: new Date().toISOString().slice(0, 7) });
+const leaveStart = (() => {
+  const d = new Date(Date.now() + 21 * 86_400_000);
+  d.setUTCDate(d.getUTCDate() + ((8 - d.getUTCDay()) % 7));
+  return d.toISOString().slice(0, 10);
+})();
+await nina.c.post('/hr/leave', { kind: 'annual', startDate: leaveStart, endDate: new Date(Date.parse(`${leaveStart}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10), reason: 'Visiting family in Gbarnga' });
+
+// Inventory: what the studio keeps in stock, a supplier, and an order on its way.
+const supply = await alex.post('/inventory/suppliers', { name: 'Monrovia Office Supply', contactName: 'Patience Doe', email: 'sales@mos.example', phone: '+231 88 600 0700' });
+const paper = await alex.post('/inventory/products', { name: 'A4 paper', sku: 'PAP-A4', unit: 'ream', category: 'Office', costCents: 450, priceCents: 0, reorderLevel: 10, quantity: 6 });
+const toner = await alex.post('/inventory/products', { name: 'Printer toner', sku: 'TON-01', unit: 'cartridge', category: 'Office', costCents: 6_500, reorderLevel: 2, quantity: 5 });
+await alex.post('/inventory/products', { name: 'Branded tote bags', sku: 'MER-TOTE', unit: 'each', category: 'Merchandise', costCents: 350, priceCents: 1_200, reorderLevel: 25, quantity: 140 });
+await alex.post('/inventory/products', { name: 'Sticker sheets', sku: 'MER-STK', unit: 'sheet', category: 'Merchandise', costCents: 40, priceCents: 150, reorderLevel: 100, quantity: 420 });
+const restock = await alex.post('/inventory/orders', { supplierId: supply.id, expectedOn: day(3), lines: [{ productId: paper.id, quantity: 40, unitCostCents: 450 }, { productId: toner.id, quantity: 3, unitCostCents: 6_500 }] });
+await alex.post(`/inventory/orders/${restock.id}/status`, { status: 'ordered' });
+
 // A guest from a client, limited to one channel.
 const client = await alex.post('/channels', { name: 'client-northwind', kind: 'private', topic: 'Shared with Northwind (external guest)', memberIds: [maya.id] });
 await addPerson('Casey Morgan', 'casey@northwind.test', 'guest', { title: 'Marketing Director, Northwind' }, { channelIds: [client.id], guestDays: 45 });
@@ -310,4 +444,6 @@ Sign in with any of these accounts (password: ${PASSWORD}):
   jordan@acme.test  Member
   nina@acme.test    Member
   casey@northwind.test  Guest (sees only #client-northwind)
+
+HR kiosk PINs (/hr/kiosk): Alex 4071, Maya 5193, Leo 6482, Jordan 7305, Nina 8264, Joseph Flomo 4826 and Esther Kollie 3917 (no accounts)
 `);

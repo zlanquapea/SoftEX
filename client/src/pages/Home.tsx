@@ -6,6 +6,7 @@ import { Icon } from '../components/Icon';
 import { useShell } from '../components/Layout';
 import { QuickAddTask } from '../components/QuickAddTask';
 import { TaskRow } from '../components/TaskDrawer';
+import { AppGrid, useAppStatus } from '../components/AppLauncher';
 import { ErrorState, FormField, Loading, Modal, Page, PageHeader, Panel, SwitchField, useAction } from '@/components/kit';
 import { ProjectCard } from '../components/ProjectCard';
 import { Badge } from '@/components/ui/badge';
@@ -142,6 +143,7 @@ export function Home() {
   const [hidden, setHidden] = useState<Section[]>(loadHidden);
   const [tuning, setTuning] = useState(false);
   const [checkin, setCheckin] = useState(false);
+  const appStatus = useAppStatus();
 
   useRealtime((e) => {
     if (['task.updated', 'notification', 'meeting.updated', 'reconnected'].includes(e.type)) reload();
@@ -233,6 +235,9 @@ export function Home() {
           </Badge>
         ))}
       </div>
+
+      {/* The launcher: every app you use, with what's waiting in each, as soon as you sign in. */}
+      <AppGrid status={appStatus} />
 
       {data.setup && <SetupGuide steps={data.setup} />}
 

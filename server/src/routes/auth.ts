@@ -1,3 +1,4 @@
+import { appPins, disabledApps } from './apps.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { IncomingMessage } from 'node:http';
 import { z } from 'zod';
@@ -212,7 +213,7 @@ export async function mePayload(ctx: Ctx, auth: Auth) {
   ))!;
   const workspace = (await ctx.db.get('SELECT * FROM workspaces WHERE id = ?', auth.workspaceId))!;
   const membership = (await ctx.db.get(
-    'SELECT role, guest_expires_at, sponsor_id FROM memberships WHERE workspace_id = ? AND user_id = ?',
+    'SELECT role, guest_expires_at, sponsor_id, app_pins FROM memberships WHERE workspace_id = ? AND user_id = ?',
     auth.workspaceId,
     auth.userId,
   ))!;
@@ -247,6 +248,8 @@ export async function mePayload(ctx: Ctx, auth: Auth) {
       retention_days: workspace.retention_days ?? null,
       legal_hold: !!workspace.legal_hold,
       ai_available: !!ctx.ai,
+      disabled_apps: disabledApps(workspace),
+      currency: workspace.currency || 'USD',
       plan: (({ id, name, status, trial_ends_at, paid_through, features, member_limit, priority_support }) => ({ id, name, status, trial_ends_at, paid_through, features, member_limit, priority_support }))(
         await effectivePlan(ctx, workspace),
       ),
@@ -254,6 +257,7 @@ export async function mePayload(ctx: Ctx, auth: Auth) {
     mode: ctx.config.mode,
     operator: isOperator(ctx, user.email),
     role: membership.role,
+    app_pins: appPins(membership),
     guest_expires_at: membership.guest_expires_at,
     mfa_setup_required: !!workspace.require_mfa && !user.mfa_enabled,
     workspaces,

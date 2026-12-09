@@ -9,7 +9,7 @@ import type { RealtimeHub } from './realtime.js';
 import type { FileStore } from './storage.js';
 import { sendPush, type MobilePushTransport, type PushTransport } from './push.js';
 import { queueEmail } from './mailer.js';
-import { newId, now } from './util.js';
+import { newId, now, plainMentions } from './util.js';
 
 export interface Config {
   uploadDir: string;
@@ -190,14 +190,14 @@ export async function notify(ctx: Ctx, workspaceId: string, input: NotifyInput) 
       kind: 'urgent',
       to: user.email,
       subject: `Urgent: ${input.title}`,
-      text: input.body ? `${input.title}\n\n“${input.body.replace(/@\[([^\]]+)\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1')}”` : input.title,
+      text: input.body ? `${input.title}\n\n“${plainMentions(input.body)}”` : input.title,
       action: { label: 'Open in Küü', url: `${ctx.config.publicUrl}${input.link ?? '/inbox'}` },
     });
   }
   // Phones and browsers get a push notification unless the person is using Küü in a window that's in front right now:
   // a background tab or another device left open must not swallow it.
   if (!silent && !ctx.hub.isActive(workspaceId, input.userId)) {
-    const pushBody = (input.body ?? '').replace(/@\[([^\]]+)\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1').slice(0, 180);
+    const pushBody = plainMentions((input.body ?? '')).slice(0, 180);
     await ctx.db.afterCommit(async () => sendPush(ctx, input.userId, { title: input.title, body: pushBody, url: input.link || '/inbox', tag: row.id }));
   }
   await ctx.hub.toUser(workspaceId, input.userId, {

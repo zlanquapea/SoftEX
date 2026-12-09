@@ -948,6 +948,329 @@ CREATE TABLE IF NOT EXISTS saved_views (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_saved_views_user ON saved_views(user_id, workspace_id);
+
+-- ===== CRM: companies, contacts, deals and what happened with them =====
+CREATE TABLE IF NOT EXISTS crm_companies (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  website TEXT NOT NULL DEFAULT '',
+  industry TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_companies_ws ON crm_companies(workspace_id, name);
+
+CREATE TABLE IF NOT EXISTS crm_contacts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_contacts_ws ON crm_contacts(workspace_id, name);
+
+CREATE TABLE IF NOT EXISTS crm_deals (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+  owner_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  stage TEXT NOT NULL DEFAULT 'lead',               -- lead | qualified | proposal | negotiation | won | lost
+  value_cents INTEGER NOT NULL DEFAULT 0,           -- in the workspace currency's minor unit
+  expected_close TEXT,
+  lost_reason TEXT NOT NULL DEFAULT '',
+  closed_at TEXT,
+  position REAL NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_deals_ws ON crm_deals(workspace_id, stage);
+
+CREATE TABLE IF NOT EXISTS crm_activities (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  deal_id TEXT REFERENCES crm_deals(id) ON DELETE CASCADE,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE CASCADE,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,                               -- note | call | email | meeting | stage
+  body TEXT NOT NULL DEFAULT '',
+  user_id TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_deal ON crm_activities(deal_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_contact ON crm_activities(contact_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_crm_activities_company ON crm_activities(company_id, created_at);
+
+-- ===== Accounting: invoices (with lines and payments), expenses =====
+CREATE TABLE IF NOT EXISTS invoices (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  number TEXT NOT NULL,
+  company_id TEXT REFERENCES crm_companies(id) ON DELETE SET NULL,
+  contact_id TEXT REFERENCES crm_contacts(id) ON DELETE SET NULL,
+  deal_id TEXT REFERENCES crm_deals(id) ON DELETE SET NULL,
+  customer_name TEXT NOT NULL,
+  customer_details TEXT NOT NULL DEFAULT '',
+  issue_date TEXT NOT NULL,
+  due_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',            -- draft | sent | paid | void (partly paid is derived)
+  tax_bp INTEGER NOT NULL DEFAULT 0,               -- tax rate in basis points (1250 = 12.5%)
+  notes TEXT NOT NULL DEFAULT '',
+  subtotal_cents INTEGER NOT NULL DEFAULT 0,
+  tax_cents INTEGER NOT NULL DEFAULT 0,
+  total_cents INTEGER NOT NULL DEFAULT 0,
+  paid_cents INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (workspace_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_ws ON invoices(workspace_id, issue_date);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  quantity REAL NOT NULL DEFAULT 1,
+  unit_cents INTEGER NOT NULL DEFAULT 0,
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS invoice_payments (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  paid_on TEXT NOT NULL,
+  method TEXT NOT NULL DEFAULT '',
+  reference TEXT NOT NULL DEFAULT '',
+  recorded_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS expenses (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  spent_on TEXT NOT NULL,
+  vendor TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'Other',
+  description TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expenses_ws ON expenses(workspace_id, spent_on);
+
+-- ===== Social media: the accounts you post to, and posts from idea to published =====
+CREATE TABLE IF NOT EXISTS social_accounts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  network TEXT NOT NULL,                            -- facebook | instagram | x | linkedin | tiktok | youtube | whatsapp
+  handle TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS social_posts (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  body TEXT NOT NULL DEFAULT '',
+  account_ids TEXT NOT NULL DEFAULT '[]',
+  campaign TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',             -- draft | review | approved | published
+  scheduled_at TEXT,
+  reminded_at TEXT,
+  published_at TEXT,
+  published_url TEXT NOT NULL DEFAULT '',
+  review_note TEXT NOT NULL DEFAULT '',
+  approver_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  file_ids TEXT NOT NULL DEFAULT '[]',
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_posts_ws ON social_posts(workspace_id, scheduled_at);
+
+-- ===== HR: employees, leave and payroll =====
+CREATE TABLE IF NOT EXISTS employees (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL, -- their Küü account, if they have one
+  name TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  job_title TEXT NOT NULL DEFAULT '',
+  department TEXT NOT NULL DEFAULT '',
+  manager_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+  employment_type TEXT NOT NULL DEFAULT 'full_time', -- full_time | part_time | contract | intern
+  start_date TEXT,
+  end_date TEXT,
+  salary_cents INTEGER NOT NULL DEFAULT 0,          -- per month
+  annual_leave_days REAL NOT NULL DEFAULT 21,
+  payment_details TEXT NOT NULL DEFAULT '',         -- bank or mobile money, for payroll (HR admins only)
+  emergency_contact TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_employees_ws ON employees(workspace_id, name);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_employees_user ON employees(workspace_id, user_id) WHERE user_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS leave_requests (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,                               -- annual | sick | unpaid | parental | other
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  days REAL NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',           -- pending | approved | rejected | cancelled
+  decided_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decision_note TEXT NOT NULL DEFAULT '',
+  requested_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leave_ws ON leave_requests(workspace_id, start_date);
+
+CREATE TABLE IF NOT EXISTS payroll_runs (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  period TEXT NOT NULL,                             -- YYYY-MM
+  status TEXT NOT NULL DEFAULT 'draft',             -- draft | approved | paid
+  paid_on TEXT,
+  expense_id TEXT REFERENCES expenses(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (workspace_id, period)
+);
+
+CREATE TABLE IF NOT EXISTS payslips (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  base_cents INTEGER NOT NULL DEFAULT 0,
+  allowances_cents INTEGER NOT NULL DEFAULT 0,
+  deductions_cents INTEGER NOT NULL DEFAULT 0,
+  net_cents INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT ''
+);
+
+-- ===== Inventory and purchasing =====
+CREATE TABLE IF NOT EXISTS products (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT 'each',
+  category TEXT NOT NULL DEFAULT '',
+  cost_cents INTEGER NOT NULL DEFAULT 0,
+  price_cents INTEGER NOT NULL DEFAULT 0,
+  quantity REAL NOT NULL DEFAULT 0,
+  reorder_level REAL NOT NULL DEFAULT 0,
+  archived_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_products_ws ON products(workspace_id, name);
+
+CREATE TABLE IF NOT EXISTS stock_movements (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  change REAL NOT NULL,                             -- + in, − out
+  kind TEXT NOT NULL,                               -- received | sold | used | adjusted | returned
+  note TEXT NOT NULL DEFAULT '',
+  purchase_order_id TEXT,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  balance_after REAL NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stock_product ON stock_movements(product_id, created_at);
+
+CREATE TABLE IF NOT EXISTS suppliers (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  contact_name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS purchase_orders (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  number TEXT NOT NULL,
+  supplier_id TEXT REFERENCES suppliers(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'draft',             -- draft | ordered | received | cancelled
+  expected_on TEXT,
+  notes TEXT NOT NULL DEFAULT '',
+  total_cents INTEGER NOT NULL DEFAULT 0,
+  received_at TEXT,
+  expense_id TEXT REFERENCES expenses(id) ON DELETE SET NULL,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (workspace_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS purchase_order_lines (
+  id TEXT PRIMARY KEY,
+  purchase_order_id TEXT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES products(id),
+  quantity REAL NOT NULL,
+  unit_cost_cents INTEGER NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0
+);
+
+-- ===== HR: time and attendance =====
+-- One row per stretch of work: clocked in, and (once they leave) clocked out. work_date is the
+-- day it started on in the workspace's HR time zone, so a day's register is one indexed lookup.
+CREATE TABLE IF NOT EXISTS attendance (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  work_date TEXT NOT NULL,
+  clock_in TEXT NOT NULL,
+  clock_out TEXT,
+  source TEXT NOT NULL DEFAULT 'self',
+  note TEXT NOT NULL DEFAULT '',
+  edited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reminded_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attendance_ws_day ON attendance(workspace_id, work_date);
+CREATE INDEX IF NOT EXISTS idx_attendance_employee ON attendance(employee_id, clock_in);
+
+CREATE TABLE IF NOT EXISTS holidays (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  date TEXT NOT NULL,
+  name TEXT NOT NULL,
+  UNIQUE (workspace_id, date)
+);
 `;
 
 /**
@@ -1016,9 +1339,30 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   ['tasks', 'team_id', 'TEXT REFERENCES teams(id) ON DELETE SET NULL'],
   ['files', 'team_id', 'TEXT REFERENCES teams(id) ON DELETE SET NULL'],
   ['messages', 'forwarded_from', 'TEXT'],
+  // The app launcher: apps a workspace turned off, and each member's pinned apps (JSON lists of app ids).
+  ['workspaces', 'disabled_apps', 'TEXT'],
+  ['memberships', 'app_pins', 'TEXT'],
+  // Accounting: the workspace's currency (ISO code) and how its invoices are headed.
+  ['workspaces', 'currency', "TEXT NOT NULL DEFAULT 'USD'"],
+  ['workspaces', 'invoice_footer', "TEXT NOT NULL DEFAULT ''"],
   // Repeating tasks: the last day a repeat may fall on (null repeats until stopped), and the occurrence it followed.
   ['tasks', 'recurrence_until', 'TEXT'],
   ['tasks', 'recurs_from', 'TEXT'],
+  // HR time and attendance: each person's working hours and kiosk PIN (hashed), and the workspace's HR clock.
+  ['employees', 'schedule_start', "TEXT NOT NULL DEFAULT '09:00'"],
+  ['employees', 'schedule_end', "TEXT NOT NULL DEFAULT '17:00'"],
+  ['employees', 'work_days', "TEXT NOT NULL DEFAULT '1,2,3,4,5'"],
+  ['employees', 'kiosk_pin_hash', 'TEXT'],
+  ['workspaces', 'hr_timezone', "TEXT NOT NULL DEFAULT 'UTC'"],
+  ['workspaces', 'hr_grace_minutes', 'INTEGER NOT NULL DEFAULT 10'],
+  // Hourly pay from attendance: how each person is paid, the workspace's overtime premium, and the hours behind a payslip.
+  ['employees', 'pay_type', "TEXT NOT NULL DEFAULT 'salary'"],
+  ['employees', 'hourly_rate_cents', 'INTEGER NOT NULL DEFAULT 0'],
+  ['workspaces', 'hr_overtime_percent', 'INTEGER NOT NULL DEFAULT 150'],
+  ['payslips', 'hourly_rate_cents', 'INTEGER'],
+  ['payslips', 'regular_minutes', 'INTEGER'],
+  ['payslips', 'overtime_minutes', 'INTEGER'],
+  ['payslips', 'overtime_percent', 'INTEGER'],
   // A forward is a copy: what the original said, who wrote it and when, frozen at the time it was forwarded.
   ['messages', 'forward_snapshot', 'TEXT'],
   // The sender's own id for a message, so a retried send after a lost response doesn't post it twice.
@@ -1071,6 +1415,16 @@ export const DATA_MIGRATIONS = [
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_personal ON channels(workspace_id, created_by) WHERE personal = 1',
   'CREATE INDEX IF NOT EXISTS idx_messages_forwarded ON messages(forwarded_from) WHERE forwarded_from IS NOT NULL',
 ];
+
+/**
+ * A table or column name for insert() and update(), which build SQL from their argument's keys. Values always go
+ * in as parameters; names must be plain lowercase identifiers, so a key that came from a request can never become SQL.
+ */
+const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
+export function identifier(name: string) {
+  if (!IDENTIFIER.test(name)) throw new Error(`Not a column or table name: ${JSON.stringify(name).slice(0, 80)}`);
+  return name;
+}
 
 export type Row = Record<string, any>;
 export type SqlValue = string | number | bigint | boolean | null | Uint8Array | Record<string, unknown> | unknown[];
@@ -1165,17 +1519,27 @@ abstract class BaseDatabase implements Database {
   }
 
   insert(table: string, values: Row) {
+    if (!IDENTIFIER.test(table)) throw new Error('Not a table name');
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
-    const cols = entries.map(([k]) => k).join(', ');
+    const cols: string[] = [];
+    for (const [k] of entries) {
+      if (!IDENTIFIER.test(k)) throw new Error('Not a column name');
+      cols.push(k);
+    }
     const marks = entries.map(() => '?').join(', ');
-    return this.run(`INSERT INTO ${table} (${cols}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
+    return this.run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${marks})`, ...entries.map(([, v]) => toSql(v)));
   }
 
   async update(table: string, id: string, values: Row) {
+    if (!IDENTIFIER.test(table)) throw new Error('Not a table name');
     const entries = Object.entries(values).filter(([, v]) => v !== undefined);
     if (!entries.length) return;
-    const set = entries.map(([k]) => `${k} = ?`).join(', ');
-    await this.run(`UPDATE ${table} SET ${set} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
+    const set: string[] = [];
+    for (const [k] of entries) {
+      if (!IDENTIFIER.test(k)) throw new Error('Not a column name');
+      set.push(`${k} = ?`);
+    }
+    await this.run(`UPDATE ${table} SET ${set.join(', ')} WHERE id = ?`, ...entries.map(([, v]) => toSql(v)), id);
   }
 }
 

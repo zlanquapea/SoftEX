@@ -1,3 +1,4 @@
+import { remindForgottenClockOuts } from './routes/attendance.js';
 import { processTranscriptions } from './routes/recordings.js';
 import type { Ctx } from './context.js';
 import { backupIfDue } from './backup.js';
@@ -5,12 +6,14 @@ import { processCheckinPrompts } from './checkins.js';
 import { processEmailQueue, queueDigests } from './mailer.js';
 import { processWebhookQueue } from './webhooks.js';
 import { processBillingNotices } from './routes/billing.js';
+import { processSocialReminders } from './routes/social.js';
 import { applyRetention, processDeadlines, processReminders, processScheduledMessages } from './routes/productivity.js';
 
 /** Run every background job once. Used by the scheduler and by tests. */
 export async function runJobsOnce(ctx: Ctx) {
   await processScheduledMessages(ctx);
   await processReminders(ctx);
+  await processSocialReminders(ctx);
   await processEmailQueue(ctx);
   await processWebhookQueue(ctx);
   await processTranscriptions(ctx);
@@ -23,6 +26,7 @@ export async function runPeriodicJobs(ctx: Ctx) {
   await applyRetention(ctx);
   await queueDigests(ctx);
   await processBillingNotices(ctx);
+  await remindForgottenClockOuts(ctx);
   await ctx.db.run('DELETE FROM rate_limits WHERE reset_at < ?', new Date().toISOString());
   await ctx.db.run('DELETE FROM realtime_events WHERE created_at < ?', new Date(Date.now() - 60 * 60_000).toISOString());
   // Push subscriptions whose browser session has ended (signed out, revoked or expired).

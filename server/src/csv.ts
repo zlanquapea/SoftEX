@@ -78,3 +78,11 @@ function ymd(y: number, mo: number, d: number) {
   if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) return null;
   return date.toISOString().slice(0, 10);
 }
+
+/** One spreadsheet cell, quoted when needed, and never read as a formula. */
+export const csvCell = (v: unknown) => {
+  const s = String(v ?? '');
+  // Keep spreadsheets from treating a cell as a formula.
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+};

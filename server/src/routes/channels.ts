@@ -19,7 +19,7 @@ import { audit, authOf, notify, publishToChannel, readNotificationGroup, recordA
 import { emitEvent } from '../webhooks.js';
 import { extractTeamMentionIds, syncTeamChannels } from '../teams.js';
 import { sendAutoReplies } from '../away.js';
-import { badRequest, extractMentionIds, forbidden, newId, notFound, now, parse, filterAsync } from '../util.js';
+import { badRequest, extractMentionIds, forbidden, newId, notFound, now, parse, filterAsync, plainMentions } from '../util.js';
 
 const ChannelName = z
   .string()
@@ -569,7 +569,7 @@ export async function postMessage(ctx: Ctx, auth: Auth, channel: Row, input: New
   const link = `/channels/${channel.id}?message=${parent?.id ?? id}`;
   // A reply only counts as seen if its thread is open; a top-level message if the channel is.
   const viewKey = parent ? `/channels/${channel.id}?thread=${parent.id}` : `/channels/${channel.id}`;
-  const preview = body.body.replace(/@\[([^\]]+)\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1');
+  const preview = plainMentions(body.body);
   const notified = new Set<string>([auth.userId]);
   const prefs = new Map((await db.all('SELECT user_id, notify FROM channel_members WHERE channel_id = ?', channel.id)).map((m) => [m.user_id, m.notify]));
   const mentioned: string[] = [];

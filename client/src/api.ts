@@ -126,11 +126,17 @@ export interface Me {
     ai_available: boolean;
     retention_days: number | null;
     legal_hold: boolean;
+    /** Apps this workspace turned off (hidden from navigation for everyone). */
+    disabled_apps?: string[];
+    /** The workspace's currency for money in CRM and accounting (ISO code). */
+    currency?: string;
     plan: PlanInfo;
   };
   mode: 'self_hosted' | 'saas';
   operator: boolean;
   role: Role;
+  /** Your pinned apps in the launcher, in order; null for the default set. */
+  app_pins?: string[] | null;
   guest_expires_at: string | null;
   mfa_setup_required: boolean;
   workspaces: { id: string; name: string; role: Role }[];

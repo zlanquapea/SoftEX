@@ -30,6 +30,13 @@ const MyWork = lazyPage(() => import('./pages/MyWork'), 'MyWork');
 const ProjectDetail = lazyPage(() => import('./pages/Projects'), 'ProjectDetail');
 const Projects = lazyPage(() => import('./pages/Projects'), 'Projects');
 const Later = lazyPage(() => import('./pages/Planning'), 'Later');
+const Apps = lazyPage(() => import('./pages/Apps'), 'Apps');
+const Crm = lazyPage(() => import('./pages/Crm'), 'Crm');
+const Accounting = lazyPage(() => import('./pages/Accounting'), 'Accounting');
+const Social = lazyPage(() => import('./pages/Social'), 'Social');
+const Hr = lazyPage(() => import('./pages/Hr'), 'Hr');
+const HrKiosk = lazyPage(() => import('./pages/HrKiosk'), 'HrKiosk');
+const Inventory = lazyPage(() => import('./pages/Inventory'), 'Inventory');
 const Workload = lazyPage(() => import('./pages/Planning'), 'Workload');
 const Requests = lazyPage(() => import('./pages/Requests'), 'Requests');
 const Pricing = lazyPage(() => import('./pages/Pricing'), 'Pricing');
@@ -91,6 +98,12 @@ const TITLES: [RegExp, string][] = [
   [/^\/requests/, 'Requests'],
   [/^\/workload/, 'Workload'],
   [/^\/later/, 'Later'],
+  [/^\/apps/, 'Apps'],
+  [/^\/crm/, 'CRM'],
+  [/^\/accounting/, 'Accounting'],
+  [/^\/social/, 'Social'],
+  [/^\/hr/, 'HR'],
+  [/^\/inventory/, 'Inventory'],
   [/^\/pricing/, 'Pricing'],
   [/^\/operator/, 'Operator console'],
   [/^\/settings/, 'Settings'],
@@ -161,6 +174,14 @@ export function App() {
     );
   }
   if (me.mfa_setup_required) return <MfaSetup required />;
+  // The HR kiosk fills the screen of a shared device, without the app around it.
+  if (location.pathname === '/hr/kiosk') {
+    return (
+      <Suspense fallback={<Loading />}>
+        <HrKiosk />
+      </Suspense>
+    );
+  }
 
   return (
     <Layout>
@@ -197,6 +218,12 @@ export function App() {
         <Route path="/requests" element={<Requests />} />
         <Route path="/workload" element={<Workload />} />
         <Route path="/later" element={<Later />} />
+        <Route path="/apps" element={<Apps />} />
+        <Route path="/crm" element={<Crm />} />
+        <Route path="/accounting" element={<Accounting />} />
+        <Route path="/social" element={<Social />} />
+        <Route path="/hr" element={<Hr />} />
+        <Route path="/inventory" element={<Inventory />} />
         <Route path="/pricing" element={<Pricing />} />
         <Route path="/operator" element={<Operator />} />
         <Route path="/settings" element={<Settings />} />

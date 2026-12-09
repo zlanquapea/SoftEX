@@ -216,3 +216,21 @@
     @apply font-sans;
   }
 }
+
+/* Printing an invoice: only the invoice, on plain paper. */
+@media print {
+  body.printing-invoice * {
+    visibility: hidden !important;
+  }
+  body.printing-invoice .invoice-print,
+  body.printing-invoice .invoice-print * {
+    visibility: visible !important;
+  }
+  body.printing-invoice .invoice-print {
+    position: fixed;
+    inset: 0;
+    border: 0 !important;
+    box-shadow: none !important;
+    padding: 1.5cm !important;
+  }
+}

@@ -162,3 +162,9 @@ export function describeDevice(userAgent: string | null | undefined): string {
     : '';
   return os ? `${browser} on ${os}` : browser;
 }
+
+/**
+ * A message with its @mentions as plain names ("@[Ada](id)" → "@Ada"). The name is bounded and can't contain
+ * brackets, so long or crafted text can't make the match slow.
+ */
+export const plainMentions = (text: string) => text.replace(/@\[([^\][\n]{1,200})\]\((?:team:)?[0-9a-f-]{36}\)/g, '@$1');
