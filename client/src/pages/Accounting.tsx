@@ -218,17 +218,7 @@ function Overview({ currency, onOpen }: { currency: string; onOpen: (id: string)
             <span className="size-2.5 rounded-sm bg-[var(--c-coral)]" /> Out
           </span>
         </div>
-        <div className="grid h-44 grid-cols-12 items-end gap-1 sm:gap-2" aria-hidden="true">
-          {data.months.map((x) => (
-            <div key={x.month} className="flex h-full flex-col justify-end gap-1">
-              <div className="flex flex-1 items-end justify-center gap-0.5">
-                <span className="w-1/2 max-w-4 rounded-t bg-[var(--c-green)]" style={{ height: `${(x.income_cents / peak) * 100}%` }} title={`In ${formatMoney(x.income_cents, currency)}`} />
-                <span className="w-1/2 max-w-4 rounded-t bg-[var(--c-coral)]" style={{ height: `${(x.expense_cents / peak) * 100}%` }} title={`Out ${formatMoney(x.expense_cents, currency)}`} />
-              </div>
-              <span className="text-center text-[10px] text-muted-foreground">{new Date(`${x.month}-01T00:00:00`).toLocaleDateString(undefined, { month: 'narrow' })}</span>
-            </div>
-          ))}
-        </div>
+        <MonthBars months={data.months} peak={peak} currency={currency} />
         <div className="sr-only">
         <table>
           <caption>Money in and out by month, {year}</caption>
@@ -868,5 +858,47 @@ function SettingsForm({ settings, onSaved }: { settings: Settings; onSaved: () =
         <Button type="submit">Save settings</Button>
       </FormActions>
     </form>
+  );
+}
+
+/** Money in and out for each month: bars that grow in, the current month marked, exact figures on hover or tap. */
+function MonthBars({ months, peak, currency }: { months: { month: string; income_cents: number; expense_cents: number; profit_cents: number }[]; peak: number; currency: string }) {
+  const [hover, setHover] = useState<number | null>(null);
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  const label = (m: string, style: 'narrow' | 'long') => new Date(`${m}-01T00:00:00`).toLocaleDateString(undefined, { month: style });
+  return (
+    // The figures are in the table below for screen readers; this is the picture of them.
+    <div className="relative grid h-44 grid-cols-12 items-end gap-1 sm:gap-2" aria-hidden="true" onPointerLeave={() => setHover(null)}>
+      {months.map((x, i) => {
+        const active = hover === i;
+        return (
+          <div
+            key={x.month}
+            className={cn('relative flex h-full cursor-default flex-col justify-end gap-1 rounded-lg transition-colors', active && 'bg-muted/60')}
+            onPointerEnter={(e) => e.pointerType === 'mouse' && setHover(i)}
+            onClick={() => setHover(active ? null : i)}
+          >
+            <div className="flex flex-1 items-end justify-center gap-0.5">
+              <span className="bar-grow w-1/2 max-w-4 rounded-t bg-[var(--c-green)]" style={{ height: `${(x.income_cents / peak) * 100}%`, animationDelay: `${i * 35}ms` }} />
+              <span className="bar-grow w-1/2 max-w-4 rounded-t bg-[var(--c-coral)]" style={{ height: `${(x.expense_cents / peak) * 100}%`, animationDelay: `${i * 35 + 60}ms` }} />
+            </div>
+            <span className={cn('text-center text-[10px] text-muted-foreground', x.month === thisMonth && 'font-semibold text-foreground')}>{label(x.month, 'narrow')}</span>
+            {active && (
+              <div
+                className={cn(
+                  'pointer-events-none absolute top-0 z-10 w-40 rounded-xl border bg-popover p-2.5 text-xs text-popover-foreground shadow-lg [animation:pop-up_0.15s_var(--ease-out)]',
+                  i < 3 ? 'left-0' : i > 8 ? 'right-0' : 'left-1/2 -translate-x-1/2',
+                )}
+              >
+                <p className="mb-1 font-semibold">{label(x.month, 'long')}</p>
+                <p className="flex justify-between gap-2"><span className="text-muted-foreground">In</span><span className="tabular-nums">{formatMoney(x.income_cents, currency)}</span></p>
+                <p className="flex justify-between gap-2"><span className="text-muted-foreground">Out</span><span className="tabular-nums">{formatMoney(x.expense_cents, currency)}</span></p>
+                <p className="mt-1 flex justify-between gap-2 border-t pt-1 font-medium"><span>Profit</span><span className={cn('tabular-nums', x.profit_cents < 0 ? 'text-destructive' : 'text-success')}>{formatMoney(x.profit_cents, currency)}</span></p>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }

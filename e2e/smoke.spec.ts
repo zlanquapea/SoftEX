@@ -62,8 +62,11 @@ test('guests only see what was shared with them', async ({ page }) => {
 
 test('password reset screen is reachable from sign-in', async ({ page }) => {
   await page.goto('/login');
-  await page.getByRole('link', { name: 'Forgot password?' }).click();
   await page.getByLabel('Work email').fill('alex@acme.test');
+  await page.getByRole('link', { name: 'Forgot password?' }).click();
+  // Wait for the reset page itself: the sign-in page has a "Work email" field too.
+  await expect(page.getByRole('heading', { name: 'Reset your password' })).toBeVisible();
+  await expect(page.getByLabel('Work email')).toHaveValue('alex@acme.test');
   await page.getByRole('button', { name: 'Email me a reset link' }).click();
   await expect(page.getByText(/reset link is on its way/)).toBeVisible();
 });

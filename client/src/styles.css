@@ -2629,3 +2629,104 @@ body {
     font-size: 16px !important;
   }
 }
+
+/* ---------- Delight: confetti, charts that grow ---------- */
+/* Confetti from a ticked box: a few pieces that fly out, spin and fade. */
+.confetti-layer {
+  position: fixed;
+  z-index: 100;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.confetti-layer span {
+  position: absolute;
+  left: -3px;
+  top: -3px;
+  width: 6px;
+  height: 8px;
+  border-radius: 2px;
+  animation: confetti 0.75s cubic-bezier(0.15, 0.7, 0.3, 1) forwards;
+}
+@keyframes confetti {
+  0% {
+    transform: translate(0, 0) rotate(0) scale(0.6);
+    opacity: 1;
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx), calc(var(--dy) + 18px)) rotate(var(--r)) scale(1);
+    opacity: 0;
+  }
+}
+/* The box itself gives a little bounce when ticked. */
+@keyframes check-pop {
+  40% {
+    transform: scale(1.25);
+  }
+}
+.task.is-done [data-slot='checkbox'][data-checked] {
+  animation: check-pop 0.32s var(--ease-out);
+}
+/* The title is struck through with a stroke that draws across. */
+.task .task-title {
+  background: linear-gradient(currentColor, currentColor) no-repeat 0 55% / 0 1px;
+  transition: background-size 0.3s var(--ease-out), color 0.2s;
+}
+.task.is-done .task-title {
+  text-decoration: none;
+  background-size: 100% 1px;
+}
+
+/* Bars grow up from the axis, one after another. */
+@keyframes bar-grow {
+  from {
+    transform: scaleY(0);
+  }
+}
+.bar-grow {
+  transform-origin: bottom;
+  animation: bar-grow 0.6s var(--ease-out) backwards;
+}
+/* "All clear" states: a gentle float for the illustration. */
+@keyframes float {
+  50% {
+    transform: translateY(-4px);
+  }
+}
+.float {
+  animation: float 3s ease-in-out infinite;
+}
+
+/* ---------- Loading ---------- */
+/* Loading states fade in after a short wait, so quick loads never flash a spinner. */
+.loading-late {
+  animation: fade-in 0.25s ease 0.18s backwards;
+}
+.skeleton {
+  background-image: linear-gradient(100deg, transparent 30%, color-mix(in oklab, var(--background) 55%, transparent) 50%, transparent 70%);
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  animation: skeleton-sweep 1.4s ease-in-out infinite;
+}
+@keyframes skeleton-sweep {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+
+/* ---------- CRM board ---------- */
+.deal-card {
+  transition: box-shadow 0.15s, opacity 0.15s, transform 0.15s var(--ease-out);
+}
+.deal-card.is-dragging {
+  opacity: 0.4;
+  transform: scale(0.97);
+}
+.deal-card.is-landed {
+  animation: pop-in 0.3s var(--ease-out);
+}
+.deal-drop-slot {
+  animation: fade-in 0.15s ease;
+}

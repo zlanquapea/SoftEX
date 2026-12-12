@@ -7,7 +7,7 @@ import { useShell } from '../components/Layout';
 import { QuickAddTask } from '../components/QuickAddTask';
 import { TaskRow } from '../components/TaskDrawer';
 import { AppGrid, useAppStatus } from '../components/AppLauncher';
-import { ErrorState, FormField, Loading, Modal, Page, PageHeader, Panel, SwitchField, useAction } from '@/components/kit';
+import { ErrorState, FormField, Modal, Page, PageHeader, PageSkeleton, Panel, SwitchField, useAction } from '@/components/kit';
 import { ProjectCard } from '../components/ProjectCard';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -20,6 +20,7 @@ import { GroupCount } from './Inbox';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { Textarea } from '@/components/ui/textarea';
+import { burstFrom } from '../motion';
 
 interface HomeData {
   since: string;
@@ -166,13 +167,16 @@ export function Home() {
   };
 
   if (error) return <ErrorState error={error} retry={reload} />;
-  if (!data) return <Loading />;
+  if (!data) return <PageSkeleton stats={4} label="Loading Home" />;
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   const first = me!.user.name.split(' ')[0];
   const complete = async (t: Task, done: boolean) => {
-    await act(() => api.patch(`/tasks/${t.id}`, { status: done ? 'done' : 'todo' }), done ? 'Task marked complete' : 'Task reopened');
+    const last = done && data?.focus.length === 1;
+    const ok = await act(() => api.patch(`/tasks/${t.id}`, { status: done ? 'done' : 'todo' }), last ? 'That’s everything for today. Well done!' : done ? 'Task marked complete' : 'Task reopened');
+    // The last task of the day gets a bigger celebration.
+    if (ok && last) burstFrom(document.getElementById('todays-focus'), 36);
     // Waited for, so the ticked box doesn't flick back before the fresh list arrives.
     await reload();
   };
@@ -251,9 +255,21 @@ export function Home() {
             action={viewAll('/my-work', 'View all')}
             contentClassName="flex flex-col"
           >
-            {data.focus.map((t) => (
-              <TaskRow key={t.id} task={t} onOpen={() => openTask(t.id)} onToggle={(d) => complete(t, d)} />
-            ))}
+            <div id="todays-focus" className="flex flex-col">
+              {data.focus.map((t) => (
+                <TaskRow key={t.id} task={t} onOpen={() => openTask(t.id)} onToggle={(d) => complete(t, d)} />
+              ))}
+              {!data.focus.length && (
+                <div className="flex items-center gap-3 rounded-2xl bg-success-soft/60 p-3 [animation:pop-up_0.3s_var(--ease-out)]">
+                  <span className="float grid size-9 shrink-0 place-items-center rounded-full bg-success text-white shadow-sm">
+                    <Icon name="check" size={18} />
+                  </span>
+                  <span className="text-sm">
+                    <strong className="font-semibold">All clear for today.</strong> <span className="text-muted-foreground">Plan tomorrow, or enjoy the quiet.</span>
+                  </span>
+                </div>
+              )}
+            </div>
             {/* Type it and press Enter; anything without a date is for today. */}
             <QuickAddTask className="mt-2" defaultDue={localToday()} onCreated={reload} placeholder="Add a task for today — or “… friday !high”" />
           </Panel>

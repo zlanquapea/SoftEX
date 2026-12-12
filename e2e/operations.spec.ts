@@ -7,6 +7,8 @@ test('HR: a member asks for leave, their manager approves it, and the balance up
   const noErrors = trackErrors(page);
   await signIn(page, 'jordan@acme.test');
   await page.goto('/hr');
+  // Stat numbers count up when they appear: read the balance once they've settled.
+  await expect(page.locator('[data-counting]')).toHaveCount(0);
   const left = Number((await page.getByText(/^\d+(\.\d+)? days$/).first().textContent())!.split(' ')[0]);
   await page.getByRole('button', { name: 'Ask for leave' }).click();
   const dialog = page.getByRole('dialog', { name: 'Ask for leave' });
@@ -41,9 +43,31 @@ test('HR: a member asks for leave, their manager approves it, and the balance up
 test('HR payroll: approve and pay, and it lands in Accounting as a Salaries expense', async ({ page }) => {
   const noErrors = trackErrors(page);
   await signIn(page, 'alex@acme.test');
+  // Joseph's overtime waits for approval first: approve part of one day, then the rest.
+  await page.goto('/hr?tab=attendance&view=overtime');
+  const rows = page.locator('.overtime-row');
+  await expect(rows.first()).toBeVisible();
+  const first = rows.first();
+  await expect(first).toContainText('Joseph Flomo');
+  await first.getByRole('button', { name: /^Approve part of/ }).click();
+  const part = page.getByRole('dialog', { name: 'Approve part of the overtime' });
+  await part.getByLabel('Hours').fill('0');
+  await part.getByLabel('Minutes').fill('20');
+  await part.getByLabel('Note (optional)').fill('Only the airport run');
+  await part.getByRole('button', { name: 'Approve 20m' }).click();
+  await expect(page.getByText('Approved Joseph Flomo’s overtime')).toBeVisible();
+  if (await page.getByRole('button', { name: 'Approve all' }).isVisible()) {
+    await page.getByRole('button', { name: 'Approve all' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Approve all' }).click();
+  } else if (await rows.count()) await rows.first().getByRole('button', { name: /^Approve Joseph/ }).click();
+  await expect(page.getByText('No overtime waiting')).toBeVisible();
+  await page.getByRole('button', { name: 'Decided' }).click();
+  await expect(rows.filter({ hasText: 'Only the airport run' })).toContainText('20m approved');
+
   await page.goto('/hr?tab=payroll');
   await page.locator('.payroll-row').first().click();
   const panel = page.getByRole('dialog', { name: /^Payroll ·/ });
+  await expect(panel.getByText('Overtime waiting for approval')).toBeHidden();
   // The seed leaves this month's payroll as a draft.
   await expect(panel.getByRole('button', { name: 'Approve' })).toBeVisible();
   {

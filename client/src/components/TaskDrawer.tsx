@@ -25,6 +25,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
+import { burstFrom } from '../motion';
 
 const STATUS_TONE = { todo: 'neutral', in_progress: 'info', blocked: 'danger', review: 'warning', done: 'success' } as const;
 
@@ -752,6 +753,8 @@ export function TaskRow({
         checked={done}
         onCheckedChange={async (checked) => {
           setPending(checked);
+          // A little celebration from the box you just ticked.
+          if (checked) burstFrom(document.activeElement?.closest('[data-slot="checkbox"]') ?? document.activeElement);
           try {
             await onToggle?.(checked);
           } finally {
@@ -766,7 +769,9 @@ export function TaskRow({
         className="task-body flex min-w-0 flex-1 flex-col items-start gap-1 text-left outline-none focus-visible:underline"
         onClick={selection ? () => selection.onChange(!selection.selected) : onOpen}
       >
-        <strong className={cn('text-sm font-medium', done && 'text-muted-foreground line-through')}>{task.title}</strong>
+        <strong className={cn('text-sm font-medium', done && 'text-muted-foreground')}>
+          <span className="task-title [box-decoration-break:clone]">{task.title}</span>
+        </strong>
         <span className="flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           {showProject &&
             (task.project ? (

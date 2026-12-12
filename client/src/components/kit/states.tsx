@@ -39,10 +39,10 @@ export function EmptyState({
   );
 }
 
-/** A centred spinner while something loads. */
+/** A centred spinner while something loads. It waits a moment before showing, so quick loads don't flicker. */
 export function Loading({ label = 'Loading', className }: { label?: string; className?: string }) {
   return (
-    <div className={cn('flex min-h-40 items-center justify-center text-muted-foreground', className)} role="status">
+    <div className={cn('loading-late flex min-h-40 items-center justify-center text-muted-foreground', className)} role="status">
       <Spinner className="size-6" aria-hidden="true" />
       <span className="sr-only">{label}…</span>
     </div>
@@ -52,10 +52,35 @@ export function Loading({ label = 'Loading', className }: { label?: string; clas
 /** Placeholder rows for a list that is loading. */
 export function LoadingRows({ rows = 4, className }: { rows?: number; className?: string }) {
   return (
-    <div className={cn('flex flex-col gap-2', className)} role="status" aria-label="Loading">
+    <div className={cn('loading-late flex flex-col gap-2', className)} role="status" aria-label="Loading">
       {Array.from({ length: rows }, (_, i) => (
-        <Skeleton key={i} className="h-12 w-full" />
+        <Skeleton key={i} className="h-12 w-full" style={{ animationDelay: `${i * 80}ms` }} />
       ))}
+    </div>
+  );
+}
+
+/** The shape of a page while it loads: a title, optional stat cards, then rows. */
+export function PageSkeleton({ stats = 0, rows = 5, label = 'Loading' }: { stats?: number; rows?: number; label?: string }) {
+  return (
+    <div className="loading-late mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-6 md:px-8" role="status" aria-label={label}>
+      <div className="flex flex-col gap-2">
+        <Skeleton className="h-3 w-28" />
+        <Skeleton className="h-8 w-64 max-w-full" />
+        <Skeleton className="h-4 w-96 max-w-full" />
+      </div>
+      {stats > 0 && (
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {Array.from({ length: stats }, (_, i) => (
+            <Skeleton key={i} className="h-24" />
+          ))}
+        </div>
+      )}
+      <div className="flex flex-col gap-2">
+        {Array.from({ length: rows }, (_, i) => (
+          <Skeleton key={i} className="h-12 w-full" />
+        ))}
+      </div>
     </div>
   );
 }

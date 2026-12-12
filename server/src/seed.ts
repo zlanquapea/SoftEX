@@ -390,7 +390,8 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
       // Mostly on time, now and then late; a lunch break for full days.
       const lateDay = jitter(1) < 0.18;
       const inMin = start - 12 + jitter(lateDay ? 50 : 20);
-      const outMin = end - 5 + jitter(70);
+      // Joseph, the driver, usually works past his hours: that's overtime for Leo or an admin to approve.
+      const outMin = e.id === joseph.id ? end + 25 + jitter(60) : end - 5 + jitter(70);
       const inAt = at(d, inMin);
       if (Date.parse(inAt) > Date.now()) continue;
       const source = e.user_id ? 'self' : 'kiosk';
@@ -417,6 +418,15 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
     const e = staff.find((x) => x.name === name);
     if (e) await alex.patch(`/hr/employees/${e.id}`, { kioskPin: pin });
   }
+}
+// Joseph's overtime from more than a week ago has been decided (one evening turned down); the rest waits for approval.
+{
+  const t = new Date().toISOString().slice(0, 10);
+  const from = new Date(Date.now() - 40 * 86_400_000).toISOString().slice(0, 10);
+  const days = (await alex.get<{ rows: { date: string; employee: { id: string } }[] }>(`/hr/overtime?from=${from}&to=${t}`)).rows.filter((r) => r.employee.id === hrJoseph.id && r.date < new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10));
+  const [declined, ...approved] = days;
+  if (declined) await alex.post('/hr/overtime/decisions', { decision: 'decline', items: [{ employeeId: hrJoseph.id, date: declined.date }], note: 'Not agreed in advance' });
+  if (approved.length) await alex.post('/hr/overtime/decisions', { decision: 'approve', items: approved.map((r) => ({ employeeId: hrJoseph.id, date: r.date })), note: 'Deliveries ran late' });
 }
 // Annual leave grows with years of service, and everyone on staff follows the policy.
 await alex.patch('/hr/settings', { leaveTiers: [{ fromYear: 1, days: 14 }, { fromYear: 2, days: 16 }, { fromYear: 3, days: 18 }, { fromYear: 5, days: 21 }], applyPolicyToEveryone: true });

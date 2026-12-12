@@ -12,7 +12,7 @@ import { QuickCreate } from './QuickCreate';
 import { TaskDrawer } from './TaskDrawer';
 import { AppSwitcher, useTrackRecentApp } from './AppLauncher';
 import { appForPath, visibleApps } from '../apps';
-import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, Loading, notify, StatusDot, useToast } from '@/components/kit';
+import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, notify, PageSkeleton, StatusDot, useToast } from '@/components/kit';
 import { dueChipLabel } from '../quickAdd';
 import { AccountBanners } from './Plan';
 import { ROLE_LABEL, dateLabel, plainMentions } from '../format';
@@ -177,7 +177,13 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
       return;
     }
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
-    content.current?.animate?.([{ opacity: 0.35 }, { opacity: 1 }], { duration: 200, easing: 'ease-out' });
+    content.current?.animate?.(
+      [
+        { opacity: 0.2, transform: 'translateY(6px)' },
+        { opacity: 1, transform: 'none' },
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+    );
   }, [location.pathname]);
 
   useRealtime((e) => {
@@ -620,7 +626,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
         <AccountBanners />
         <div className="min-w-0 flex-1" ref={content}>
           <ErrorBoundary resetKey={location.pathname}>
-            <Suspense fallback={<Loading />}>{children}</Suspense>
+            <Suspense fallback={<PageSkeleton />}>{children}</Suspense>
           </ErrorBoundary>
         </div>
       </SidebarInset>

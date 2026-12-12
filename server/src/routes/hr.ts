@@ -5,7 +5,7 @@ import type { Row } from '../db.js';
 import { audit, authOf, notify, type Ctx } from '../context.js';
 import { badRequest, forbidden, newId, notFound, now, parse, parsePatch, today } from '../util.js';
 import { disabledApps, requireApp } from './apps.js';
-import { hashPin, payableHours, payForHours, scheduleOf, weakPin } from './attendance.js';
+import { hashPin, overtimeWaitingCount, payableHours, payForHours, scheduleOf, weakPin } from './attendance.js';
 import { HHMM } from '../hrtime.js';
 import { LEAVE_KINDS, leaveAllowance, policyOf } from '../leavepolicy.js';
 
@@ -136,6 +136,7 @@ export function hrRouter(ctx: Ctx) {
       balance: me ? await balance(me) : null,
       is_admin: isAdmin(auth),
       manages: reports.length,
+      overtime_waiting: await overtimeWaitingCount(db, auth),
       pending_for_me: isAdmin(auth)
         ? Number((await db.get("SELECT COUNT(*) AS n FROM leave_requests WHERE workspace_id = ? AND status = 'pending'", auth.workspaceId))!.n)
         : reports.length
@@ -449,6 +450,7 @@ export function hrRouter(ctx: Ctx) {
           overtime_minutes: Number(s.overtime_minutes ?? 0),
           leave_minutes: Number(s.leave_minutes ?? 0),
           holiday_minutes: Number(s.holiday_minutes ?? 0),
+          declined_overtime_minutes: Number(s.declined_overtime_minutes ?? 0),
           overtime_percent: Number(s.overtime_percent ?? 150),
         };
   /** The payslip columns for an hourly person's hours. */
@@ -458,10 +460,11 @@ export function hrRouter(ctx: Ctx) {
     overtime_minutes: h.hours.overtime_minutes,
     leave_minutes: h.hours.leave_minutes,
     holiday_minutes: h.hours.holiday_minutes,
+    declined_overtime_minutes: h.hours.declined_overtime_minutes,
     overtime_percent: h.pct,
   });
   const sameHours = (h: Awaited<ReturnType<typeof hourlyPay>>['hours'], s: Row) =>
-    h.regular_minutes === Number(s.regular_minutes) && h.overtime_minutes === Number(s.overtime_minutes) && h.leave_minutes === Number(s.leave_minutes ?? 0) && h.holiday_minutes === Number(s.holiday_minutes ?? 0);
+    h.regular_minutes === Number(s.regular_minutes) && h.overtime_minutes === Number(s.overtime_minutes) && h.leave_minutes === Number(s.leave_minutes ?? 0) && h.holiday_minutes === Number(s.holiday_minutes ?? 0) && h.declined_overtime_minutes === Number(s.declined_overtime_minutes ?? 0);
 
   /** Hourly people's pay for a month, from their attendance. */
   const hourlyPay = async (workspaceId: string, e: Row, period: string) => {
@@ -500,6 +503,8 @@ export function hrRouter(ctx: Ctx) {
         // Attendance changed since these hours were taken, or there are clock-ins with no clock-out.
         hours_changed: live.has(s.id) ? !sameHours(live.get(s.id)!.hours, s) : false,
         missed_clock_outs: live.get(s.id)?.hours.missed_clock_outs ?? 0,
+        // Overtime nobody has approved or turned down yet: not paid, and the payroll can't be approved until it's decided.
+        pending_overtime_minutes: live.get(s.id)?.hours.pending_overtime_minutes ?? 0,
       })),
     };
   };
@@ -626,6 +631,8 @@ export function hrRouter(ctx: Ctx) {
       const current = await serializeRun(run);
       const missed = current.payslips.filter((p) => p.missed_clock_outs > 0);
       if (missed.length) throw badRequest(`${missed.map((p) => p.employee.name).join(', ')} ${missed.length === 1 ? 'has' : 'have'} clock-ins with no clock-out this month. Fix them in Attendance, then recalculate hours.`);
+      const waiting = current.payslips.filter((p) => p.pending_overtime_minutes > 0);
+      if (waiting.length) throw badRequest(`${waiting.map((p) => p.employee.name).join(', ')} ${waiting.length === 1 ? 'has' : 'have'} overtime waiting for approval this month. Approve or turn it down in Attendance → Overtime, then recalculate hours.`);
       if (current.payslips.some((p) => p.hours_changed)) throw badRequest('Attendance has changed since these hours were taken. Recalculate hours first.');
     }
     let expenseId: string | null = null;
