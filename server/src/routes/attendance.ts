@@ -125,8 +125,27 @@ export interface PayableHours {
   leave_minutes: number;
   /** Scheduled hours on public holidays that fall on the person's work days, at the normal rate. */
   holiday_minutes: number;
+  /** Overtime that was turned down: paid at the normal rate (counted in regular_minutes too) or not at all, as the workspace says. */
+  declined_overtime_minutes: number;
+  /** Overtime nobody has decided on yet: not paid until it is approved or turned down. */
+  pending_overtime_minutes: number;
+  /** Each day with overtime, and what was decided about it. */
+  overtime_days: OvertimeDay[];
   /** Clock-ins from before today with no clock-out: not paid until someone fixes them. */
   missed_clock_outs: number;
+}
+
+export interface OvertimeDay {
+  date: string;
+  worked_minutes: number;
+  overtime_minutes: number;
+  approved_minutes: number;
+  declined_minutes: number;
+  pending_minutes: number;
+  first_in: string | null;
+  last_out: string | null;
+  holiday: string | null;
+  decision: { note: string; decided_by: string | null; decided_at: string } | null;
 }
 
 /**
@@ -138,9 +157,14 @@ export interface PayableHours {
  * of a kind the workspace pays (when they didn't also clock in that day), and each public holiday on
  * one of their work days while they were employed, if the workspace pays holidays. Working on a
  * holiday is paid on top, as overtime.
+ *
+ * When the workspace has overtime approval on (the default), overtime is paid at the overtime rate
+ * only once approved, day by day. Overtime that is turned down is paid at the normal rate or not at
+ * all (a workspace setting); overtime nobody has decided on yet isn't paid, and is reported so payroll
+ * can't be approved until someone decides.
  */
 export async function payableHours(db: Database, workspaceId: string, e: Row, first: string, last: string): Promise<PayableHours> {
-  const ws = await db.get('SELECT hr_timezone, hr_grace_minutes, hr_paid_leave_kinds, hr_pay_holidays FROM workspaces WHERE id = ?', workspaceId);
+  const ws = await db.get('SELECT hr_timezone, hr_grace_minutes, hr_paid_leave_kinds, hr_pay_holidays, hr_overtime_approval, hr_declined_overtime FROM workspaces WHERE id = ?', workspaceId);
   const tz = validTimeZone(String(ws?.hr_timezone ?? 'UTC')) ? String(ws!.hr_timezone) : 'UTC';
   const settings = { timezone: tz, grace: Number(ws?.hr_grace_minutes ?? 10) };
   const today = localDay(Date.now(), tz);
@@ -151,7 +175,10 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
   const leave = (await db.all("SELECT kind, start_date, end_date FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?", e.id, last, first)).filter((l) => paidKinds.includes(l.kind));
   const schedule = scheduleOf(e);
   const dayLength = scheduledMinutes(schedule);
-  const out: PayableHours = { regular_minutes: 0, overtime_minutes: 0, leave_minutes: 0, holiday_minutes: 0, missed_clock_outs: 0 };
+  const approval = !!Number(ws?.hr_overtime_approval ?? 1);
+  const payDeclined = ws?.hr_declined_overtime !== 'unpaid';
+  const decisions = new Map((await db.all('SELECT * FROM overtime_decisions WHERE employee_id = ? AND work_date >= ? AND work_date <= ?', e.id, first, last)).map((d) => [d.work_date as string, d]));
+  const out: PayableHours = { regular_minutes: 0, overtime_minutes: 0, leave_minutes: 0, holiday_minutes: 0, declined_overtime_minutes: 0, pending_overtime_minutes: 0, overtime_days: [], missed_clock_outs: 0 };
   for (const date of eachDay(first, last)) {
     const day = sessions.filter((x) => x.work_date === date);
     out.missed_clock_outs += day.filter((x) => !x.clock_out && date < today).length;
@@ -165,8 +192,31 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
     }
     if (!closed.length) continue;
     const f = dayFacts({ date, employee: { ...e, start_date: null, end_date: null }, sessions: closed, onLeave: false, holiday: holidays.get(date) ?? null, settings });
-    out.overtime_minutes += f.overtime_minutes;
     out.regular_minutes += f.minutes - f.overtime_minutes;
+    if (!f.overtime_minutes) continue;
+    const d = decisions.get(date);
+    // What was decided covers the overtime the decider saw; anything beyond it waits for a new decision.
+    // With approval off, all overtime counts as approved.
+    const seen = !approval ? f.overtime_minutes : d ? Math.min(f.overtime_minutes, Number(d.overtime_minutes)) : 0;
+    const approved = !approval ? seen : d ? Math.min(seen, Number(d.approved_minutes)) : 0;
+    const declined = seen - approved;
+    const pending = f.overtime_minutes - seen;
+    out.overtime_minutes += approved;
+    out.declined_overtime_minutes += declined;
+    if (payDeclined) out.regular_minutes += declined;
+    out.pending_overtime_minutes += pending;
+    out.overtime_days.push({
+      date,
+      worked_minutes: f.minutes,
+      overtime_minutes: f.overtime_minutes,
+      approved_minutes: approved,
+      declined_minutes: declined,
+      pending_minutes: pending,
+      first_in: f.first_in,
+      last_out: f.last_out,
+      holiday: f.holiday,
+      decision: d ? { note: String(d.note ?? ''), decided_by: d.decided_by ?? null, decided_at: String(d.decided_at) } : null,
+    });
   }
   return out;
 }
@@ -334,12 +384,11 @@ export function attendanceRouter(ctx: Ctx) {
   // ----- Your own clock -----
 
   /** What an hourly person's week comes to so far: time worked, plus paid leave and holidays up to today. */
-  const weekPay = async (workspaceId: string, me: Row, totals: { worked_minutes: number; overtime_minutes: number }, monday: string, today: string) => {
+  const weekPay = async (workspaceId: string, me: Row, monday: string, today: string) => {
     const pct = await overtimePercent(workspaceId);
-    const off = await payableHours(db, workspaceId, me, monday, today);
+    const h = await payableHours(db, workspaceId, me, monday, today);
     const rate = Number(me.hourly_rate_cents);
-    const h = { regular_minutes: totals.worked_minutes - totals.overtime_minutes, overtime_minutes: totals.overtime_minutes, leave_minutes: off.leave_minutes, holiday_minutes: off.holiday_minutes };
-    return { hourly_rate_cents: rate, overtime_percent: pct, leave_minutes: off.leave_minutes, holiday_minutes: off.holiday_minutes, week_cents: payForHours(h, rate, pct) };
+    return { hourly_rate_cents: rate, overtime_percent: pct, leave_minutes: h.leave_minutes, holiday_minutes: h.holiday_minutes, pending_overtime_minutes: h.pending_overtime_minutes, week_cents: payForHours(h, rate, pct) };
   };
 
   r.get('/hr/clock', async (req, res) => {
@@ -357,7 +406,7 @@ export function attendanceRouter(ctx: Ctx) {
     res.json({
       employee: { id: me.id, name: me.name, has_kiosk_pin: !!me.kiosk_pin_hash },
       // Your own pay, so hourly staff can see what this week's hours come to.
-      pay: me.pay_type === 'hourly' && Number(me.hourly_rate_cents) > 0 ? await weekPay(auth.workspaceId, me, summary.totals, monday, today) : null,
+      pay: me.pay_type === 'hourly' && Number(me.hourly_rate_cents) > 0 ? await weekPay(auth.workspaceId, me, monday, today) : null,
       timezone: settings.timezone,
       grace_minutes: settings.grace,
       today,
@@ -669,15 +718,126 @@ export function attendanceRouter(ctx: Ctx) {
     res.json({ ok: true });
   });
 
+  // ----- Overtime approval (hourly staff) -----
+
+  /** Hourly people whose overtime this person decides on: everyone for admins, their team for managers (never themselves). */
+  const overtimeScope = async (auth: Auth) => {
+    const hourly = await db.all("SELECT * FROM employees WHERE workspace_id = ? AND pay_type = 'hourly' AND hourly_rate_cents > 0 ORDER BY name", auth.workspaceId);
+    if (isAdmin(auth)) return hourly;
+    const team = new Set(await reportIds(auth));
+    return hourly.filter((e) => team.has(e.id) && e.user_id !== auth.userId);
+  };
+  /** "employee|YYYY-MM" for payslips in a payroll that's approved or paid: those days' overtime is settled. */
+  const settledMonths = async (workspaceId: string) =>
+    new Set((await db.all("SELECT s.employee_id, r.period FROM payslips s JOIN payroll_runs r ON r.id = s.run_id WHERE r.workspace_id = ? AND r.status <> 'draft'", workspaceId)).map((x) => `${x.employee_id}|${x.period}`));
+  const approvalOn = async (workspaceId: string) => !!Number((await db.get('SELECT hr_overtime_approval FROM workspaces WHERE id = ?', workspaceId))?.hr_overtime_approval ?? 1);
+
+  /** Days with overtime for the hourly people you decide on: waiting for a decision, or already decided. */
+  r.get('/hr/overtime', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const settings = await settingsOf(auth.workspaceId);
+    const today = localDay(Date.now(), settings.timezone);
+    const q = parse(z.object({ from: z.string().regex(DAY).optional(), to: z.string().regex(DAY).optional(), status: z.enum(['waiting', 'decided', 'all']).default('waiting') }), req.query);
+    const from = q.from ?? `${addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7)}-01`;
+    const to = q.to ?? today;
+    if (to < from) throw badRequest('The end of the range is before its start');
+    if (eachDay(from, to).length > 93) throw badRequest('Pick at most three months at a time');
+    const people = await overtimeScope(auth);
+    if (!isAdmin(auth) && !people.length && !(await reportIds(auth)).length) throw forbidden('Only managers and admins decide on overtime');
+    const settled = await settledMonths(auth.workspaceId);
+    const deciders = new Map((await db.all('SELECT id, name FROM users WHERE id IN (SELECT decided_by FROM overtime_decisions WHERE workspace_id = ?)', auth.workspaceId)).map((u) => [u.id as string, u.name as string]));
+    const rows = [];
+    for (const e of people) {
+      const h = await payableHours(db, auth.workspaceId, e, from, to);
+      for (const d of h.overtime_days) {
+        const isSettled = settled.has(`${e.id}|${d.date.slice(0, 7)}`);
+        // A month whose payroll is already approved or paid is settled: nothing there waits for a decision.
+        const waiting = d.pending_minutes > 0 && !isSettled;
+        if ((q.status === 'waiting' && !waiting) || (q.status === 'decided' && !d.decision)) continue;
+        rows.push({
+          employee: { id: e.id, name: e.name, job_title: e.job_title, user_id: e.user_id },
+          schedule: scheduleOf(e),
+          ...d,
+          decision: d.decision ? { ...d.decision, decided_by_name: d.decision.decided_by ? (deciders.get(d.decision.decided_by) ?? '') : '' } : null,
+          settled: isSettled,
+        });
+      }
+    }
+    rows.sort((a, b) => b.date.localeCompare(a.date) || a.employee.name.localeCompare(b.employee.name));
+    res.json({ approval: await approvalOn(auth.workspaceId), timezone: settings.timezone, from, to, rows });
+  });
+
+  /**
+   * Approve overtime (all of a day's, or some minutes of it), turn it down, or reopen a decision.
+   * Admins decide for anyone, managers for their team; nobody but an admin decides on their own.
+   * Months whose payroll is approved or paid are settled and can't change.
+   */
+  r.post('/hr/overtime/decisions', async (req, res) => {
+    const auth = authOf(req);
+    await guard(auth);
+    const b = parse(
+      z.object({
+        decision: z.enum(['approve', 'decline', 'reopen']),
+        items: z.array(z.object({ employeeId: z.string(), date: z.string().regex(DAY), minutes: z.number().int().min(0).max(24 * 60).optional() })).min(1).max(200),
+        note: z.string().trim().max(500).default(''),
+      }),
+      req.body,
+    );
+    if (!(await approvalOn(auth.workspaceId))) throw badRequest('Overtime approval is turned off in HR settings');
+    const scope = new Map((await overtimeScope(auth)).map((e) => [e.id as string, e]));
+    const settled = await settledMonths(auth.workspaceId);
+    const touched = new Map<string, { e: Row; days: string[] }>();
+    // Check everything first, so a batch either all goes through or none of it does.
+    const plan: { e: Row; date: string; overtime: number; approved: number }[] = [];
+    for (const item of b.items) {
+      const e = scope.get(item.employeeId);
+      if (!e) {
+        const exists = await db.get('SELECT user_id FROM employees WHERE id = ? AND workspace_id = ?', item.employeeId, auth.workspaceId);
+        if (!exists) throw notFound('Employee');
+        throw forbidden(exists.user_id === auth.userId ? 'Someone else has to decide on your own overtime' : 'Only their manager or an admin can decide on this overtime');
+      }
+      if (settled.has(`${e.id}|${item.date.slice(0, 7)}`)) throw badRequest(`${e.name}’s payroll for ${item.date.slice(0, 7)} is already approved, so that overtime is settled`);
+      const day = (await payableHours(db, auth.workspaceId, e, item.date, item.date)).overtime_days[0];
+      if (b.decision !== 'reopen' && !day) throw badRequest(`${e.name} has no overtime on ${item.date}`);
+      const overtime = day?.overtime_minutes ?? 0;
+      if (item.minutes !== undefined && item.minutes > overtime) throw badRequest(`${e.name} has only ${overtime} minutes of overtime on ${item.date}`);
+      plan.push({ e, date: item.date, overtime, approved: b.decision === 'approve' ? (item.minutes ?? overtime) : 0 });
+    }
+    await db.transaction(async () => {
+      for (const p of plan) {
+        await db.run('DELETE FROM overtime_decisions WHERE employee_id = ? AND work_date = ?', p.e.id, p.date);
+        if (b.decision !== 'reopen') {
+          await db.insert('overtime_decisions', { id: newId(), workspace_id: auth.workspaceId, employee_id: p.e.id, work_date: p.date, overtime_minutes: p.overtime, approved_minutes: p.approved, note: b.note, decided_by: auth.userId, decided_at: now() });
+        }
+        const t = touched.get(p.e.id) ?? { e: p.e, days: [] };
+        t.days.push(p.date);
+        touched.set(p.e.id, t);
+      }
+    });
+    const word = { approve: 'approved', decline: 'turned down', reopen: 'reopened' }[b.decision];
+    for (const { e, days } of touched.values()) {
+      await audit(ctx, auth.workspaceId, auth.userId, `hr.overtime_${b.decision === 'approve' ? 'approved' : b.decision === 'decline' ? 'declined' : 'reopened'}`, 'employee', e.id, { name: e.name, days, note: b.note || undefined });
+      if (e.user_id && b.decision !== 'reopen') {
+        const when = days.length === 1 ? days[0] : `${days.length} days`;
+        await notify(ctx, auth.workspaceId, { userId: e.user_id, kind: 'hr', title: `Your overtime (${when}) was ${word}`, body: b.note || undefined, link: '/hr', actorId: auth.userId });
+      }
+    }
+    await changed(auth.workspaceId);
+    res.json({ ok: true, decided: plan.length });
+  });
+
   const settingsOut = async (workspaceId: string) => {
     const s = await settingsOf(workspaceId);
-    const ws = await db.get('SELECT hr_overtime_percent, hr_leave_tiers, hr_leave_prorate, hr_paid_leave_kinds, hr_pay_holidays FROM workspaces WHERE id = ?', workspaceId);
+    const ws = await db.get('SELECT hr_overtime_percent, hr_leave_tiers, hr_leave_prorate, hr_paid_leave_kinds, hr_pay_holidays, hr_overtime_approval, hr_declined_overtime FROM workspaces WHERE id = ?', workspaceId);
     const policy = policyOf(ws);
     const counts = await db.all('SELECT leave_follows_policy AS f, COUNT(*) AS n FROM employees WHERE workspace_id = ? AND (end_date IS NULL OR end_date >= ?) GROUP BY leave_follows_policy', workspaceId, localDay(Date.now(), s.timezone));
     return {
       timezone: s.timezone,
       grace_minutes: s.grace,
       overtime_percent: Number(ws?.hr_overtime_percent ?? 150),
+      overtime_approval: !!Number(ws?.hr_overtime_approval ?? 1),
+      declined_overtime: ws?.hr_declined_overtime === 'unpaid' ? 'unpaid' : 'regular',
       leave_policy: {
         tiers: policy.tiers,
         prorate_first_year: policy.prorate_first_year,
@@ -705,6 +865,10 @@ export function attendanceRouter(ctx: Ctx) {
         timezone: z.string().max(64),
         graceMinutes: z.number().int().min(0).max(120),
         overtimePercent: z.number().int().min(100).max(300),
+        /** Overtime for hourly staff is paid at the overtime rate only once approved. */
+        overtimeApproval: z.boolean(),
+        /** Turned-down overtime is paid at the normal rate, or not at all. */
+        declinedOvertime: z.enum(['regular', 'unpaid']),
         /** Leave by years of service; null turns the policy off (everyone keeps their own number). */
         leaveTiers: z.array(Tier).min(1).max(20).nullable(),
         prorateFirstYear: z.boolean(),
@@ -730,6 +894,8 @@ export function attendanceRouter(ctx: Ctx) {
       hr_timezone: b.timezone,
       hr_grace_minutes: b.graceMinutes,
       hr_overtime_percent: b.overtimePercent,
+      hr_overtime_approval: b.overtimeApproval === undefined ? undefined : b.overtimeApproval ? 1 : 0,
+      hr_declined_overtime: b.declinedOvertime,
       hr_leave_tiers: tiers,
       hr_leave_prorate: b.prorateFirstYear === undefined ? undefined : b.prorateFirstYear ? 1 : 0,
       hr_paid_leave_kinds: b.paidLeaveKinds ? PAYABLE_KINDS.filter((k) => b.paidLeaveKinds!.includes(k)).join(',') : undefined,

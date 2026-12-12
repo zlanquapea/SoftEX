@@ -252,6 +252,8 @@ describe('Hourly pay from attendance', () => {
     await a.post('/api/hr/employees').send({ name: 'Rae No Rate', payType: 'hourly' }).expect(201);
     expect((await a.get('/api/hr/settings')).body.overtime_percent).toBe(150);
     expect((await a.patch('/api/hr/settings').send({ overtimePercent: 50 })).status).toBe(400);
+    // Overtime approval has its own test; here overtime is paid as soon as it's worked.
+    await a.patch('/api/hr/settings').send({ overtimeApproval: false }).expect(200);
 
     // Last month: a normal Monday, a Tuesday with two hours over, and two hours on a Saturday.
     const d = new Date();
@@ -360,6 +362,7 @@ describe('Hourly pay for paid leave and holidays', () => {
     const a = owner.agent;
     // Hal: $10.00 an hour, Monday to Friday, 09:00 to 17:00 (8 hours).
     const hal = (await a.post('/api/hr/employees').send({ name: 'Hal Hourly', payType: 'hourly', hourlyRateCents: 1000 }).expect(201)).body;
+    await a.patch('/api/hr/settings').send({ overtimeApproval: false }).expect(200);
     const d = new Date();
     d.setUTCDate(1);
     d.setUTCMonth(d.getUTCMonth() - 1);
@@ -386,6 +389,85 @@ describe('Hourly pay for paid leave and holidays', () => {
     expect((await a.get(`/api/hr/payroll/${run.id}`)).body.payslips[0].hours_changed).toBe(true);
     const again = (await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200)).body.payslips[0];
     expect(again).toMatchObject({ base_cents: 11_000, hours: { leave_minutes: 0, holiday_minutes: 0 }, hours_changed: false });
+  });
+});
+
+describe('Overtime approval for hourly staff', () => {
+  it('pays overtime at the overtime rate only once approved, and holds payroll until it is decided', async () => {
+    env = setup();
+    const owner = await registerOwner(env, 'Ada Owner');
+    const lead = await invite(env, owner.agent, 'member', {}, 'Lou Lead');
+    const hourly = await invite(env, owner.agent, 'member', {}, 'Hal Hourly');
+    const a = owner.agent;
+    const lou = (await a.post('/api/hr/employees').send({ name: 'Lou Lead', userId: lead.id, payType: 'hourly', hourlyRateCents: 2000 }).expect(201)).body;
+    // Hal: $10.00 an hour, 09:00 to 17:00 on weekdays, managed by Lou.
+    const hal = (await a.post('/api/hr/employees').send({ name: 'Hal Hourly', userId: hourly.id, managerId: lou.id, payType: 'hourly', hourlyRateCents: 1000 }).expect(201)).body;
+    expect((await a.get('/api/hr/settings')).body).toMatchObject({ overtime_approval: true, declined_overtime: 'regular' });
+
+    const d = new Date();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() - 1);
+    while (d.getUTCDay() !== 1) d.setUTCDate(d.getUTCDate() + 1);
+    const mon = d.toISOString().slice(0, 10);
+    const period = mon.slice(0, 7);
+    const add = (who: string, date: string, start: string, end: string) => a.post('/api/hr/attendance').send({ employeeId: who, date, start, end, note: 'Sheet' }).expect(201);
+    await add(hal.id, mon, '09:00', '19:00'); // 2h over
+    await add(hal.id, addDays(mon, 1), '09:00', '18:00'); // 1h over
+    await add(hal.id, addDays(mon, 5), '10:00', '13:00'); // 3h on a Saturday: all overtime
+    await add(lou.id, mon, '09:00', '18:00'); // Lou's own hour over
+
+    // Lou decides on Hal's overtime, not his own; Hal can't see the queue.
+    const queue = (await lead.agent.get(`/api/hr/overtime?from=${period}-01&to=${addDays(mon, 6)}`).expect(200)).body;
+    expect(queue.rows.map((r: { employee: { name: string }; date: string; pending_minutes: number }) => [r.employee.name, r.date, r.pending_minutes])).toEqual([
+      ['Hal Hourly', addDays(mon, 5), 180],
+      ['Hal Hourly', addDays(mon, 1), 60],
+      ['Hal Hourly', mon, 120],
+    ]);
+    expect((await hourly.agent.get('/api/hr/overtime')).status).toBe(403);
+    expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: lou.id, date: mon }] })).body.error).toContain('your own overtime');
+    expect((await lead.agent.get('/api/hr/me')).body.overtime_waiting).toBe(3);
+
+    // Nothing decided: the draft pays regular hours only, and can't be approved.
+    const run = (await a.post('/api/hr/payroll').send({ period }).expect(201)).body;
+    const slip = () => a.get(`/api/hr/payroll/${run.id}`).then((r) => r.body.payslips.find((p: { employee: { name: string } }) => p.employee.name === 'Hal Hourly'));
+    expect(await slip()).toMatchObject({ base_cents: 16_000, pending_overtime_minutes: 360, hours: { regular_minutes: 960, overtime_minutes: 0 } });
+    expect((await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'approved' })).body.error).toContain('overtime waiting for approval');
+
+    // Approve Monday in full, an hour of the Saturday, and turn Tuesday down.
+    expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: addDays(mon, 5), minutes: 240 }] })).body.error).toContain('only 180 minutes');
+    expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: addDays(mon, 2) }] })).body.error).toContain('no overtime');
+    await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: mon }, { employeeId: hal.id, date: addDays(mon, 5), minutes: 60 }], note: 'Stock count' }).expect(200);
+    await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'decline', items: [{ employeeId: hal.id, date: addDays(mon, 1) }], note: 'Not needed' }).expect(200);
+    await a.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: lou.id, date: mon }] }).expect(200);
+    const decided = (await lead.agent.get(`/api/hr/overtime?from=${period}-01&to=${addDays(mon, 6)}&status=decided`)).body.rows;
+    expect(decided.find((r: { date: string }) => r.date === mon)).toMatchObject({ approved_minutes: 120, pending_minutes: 0, decision: { note: 'Stock count', decided_by_name: 'Lou Lead' } });
+    const titles = (await env.softex.ctx.db.all('SELECT title FROM notifications WHERE user_id = ?', hourly.id)).map((n) => n.title);
+    expect(titles).toContain('Your overtime (2 days) was approved');
+    expect(titles).toContain(`Your overtime (${addDays(mon, 1)}) was turned down`);
+
+    // Turned-down and unapproved Saturday hours are paid at the normal rate (the default):
+    // 16h + 1h turned down + 2h of Saturday at $10, and 3h approved at $15.
+    expect((await slip()).hours_changed).toBe(true);
+    await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200);
+    expect(await slip()).toMatchObject({ base_cents: 23_500, pending_overtime_minutes: 0, hours: { regular_minutes: 960 + 60 + 120, overtime_minutes: 180, declined_overtime_minutes: 180 } });
+    // Or not paid at all, if the workspace says so.
+    await a.patch('/api/hr/settings').send({ declinedOvertime: 'unpaid' }).expect(200);
+    await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200);
+    expect(await slip()).toMatchObject({ base_cents: 20_500, hours: { regular_minutes: 960, overtime_minutes: 180, declined_overtime_minutes: 180 } });
+
+    // More overtime after a decision waits for a new one.
+    await add(hal.id, mon, '19:30', '20:00');
+    expect((await slip()).pending_overtime_minutes).toBe(30);
+    await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: mon }] }).expect(200);
+    await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200);
+    await a.post(`/api/hr/payroll/${run.id}/status`).send({ status: 'approved' }).expect(200);
+    // Once the payroll is approved the month is settled.
+    expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'reopen', items: [{ employeeId: hal.id, date: mon }] })).body.error).toContain('already approved');
+
+    // With approval off, overtime is paid straight away and decisions aren't taken.
+    await a.patch('/api/hr/settings').send({ overtimeApproval: false }).expect(200);
+    expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: mon }] })).body.error).toContain('turned off');
+    expect((await lead.agent.get('/api/hr/me')).body.overtime_waiting).toBe(0);
   });
 });
 

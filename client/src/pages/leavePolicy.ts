@@ -8,6 +8,8 @@ export interface HrSettingsData {
   timezone: string;
   grace_minutes: number;
   overtime_percent: number;
+  overtime_approval: boolean;
+  declined_overtime: 'regular' | 'unpaid';
   leave_policy: { tiers: LeaveTier[] | null; prorate_first_year: boolean; following: number; custom: number };
   paid_leave_kinds: string[];
   pay_holidays: boolean;

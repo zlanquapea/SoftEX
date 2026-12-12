@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
 import { useApi, useRealtime } from '../hooks';
 import { centsToInput, formatMoney, parseMoney } from '../money';
 import { usePeople, useSession } from '../session';
-import { Attendance, ClockCard, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
+import { Attendance, ClockCard, duration, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
 import { ordinal, policyAllowance, tierSummary, type HrSettingsData } from './leavePolicy';
 import {
   Callout,
@@ -31,7 +31,7 @@ import {
   useAction,
   useConfirm,
 } from '@/components/kit';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { cn } from '@/lib/utils';
@@ -101,6 +101,7 @@ interface Payslip {
   hours: SlipHours | null;
   hours_changed?: boolean;
   missed_clock_outs?: number;
+  pending_overtime_minutes?: number;
 }
 interface SlipHours {
   rate_cents: number;
@@ -108,16 +109,18 @@ interface SlipHours {
   overtime_minutes: number;
   leave_minutes?: number;
   holiday_minutes?: number;
+  declined_overtime_minutes?: number;
   overtime_percent: number;
 }
-const hrs = (m: number) => `${Math.floor(m / 60)}h${m % 60 ? ` ${String(m % 60).padStart(2, '0')}m` : ''}`;
+const hrs = (m: number) => (m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ` ${String(m % 60).padStart(2, '0')}m` : ''}`);
 /** "38h worked + 16h paid leave + 8h holiday + 4h overtime (×1.5) at $10.00/h". */
 const hoursLine = (h: SlipHours, currency: string) => {
   const parts = [`${hrs(h.regular_minutes)}${h.leave_minutes || h.holiday_minutes ? ' worked' : ''}`];
   if (h.leave_minutes) parts.push(`${hrs(h.leave_minutes)} paid leave`);
   if (h.holiday_minutes) parts.push(`${hrs(h.holiday_minutes)} holiday`);
   if (h.overtime_minutes) parts.push(`${hrs(h.overtime_minutes)} overtime (×${h.overtime_percent / 100})`);
-  return `${parts.join(' + ')} at ${formatMoney(h.rate_cents, currency)}/h`;
+  const declined = h.declined_overtime_minutes ? ` · ${hrs(h.declined_overtime_minutes)} overtime turned down` : '';
+  return `${parts.join(' + ')} at ${formatMoney(h.rate_cents, currency)}/h${declined}`;
 };
 const payLabel = (e: Employee, currency: string) => (e.pay_type === 'hourly' ? (e.hourly_rate_cents ? `${formatMoney(e.hourly_rate_cents, currency)}/h` : '') : e.salary_cents ? `${formatMoney(e.salary_cents, currency, { compact: true })}/mo` : '');
 interface Run {
@@ -137,6 +140,8 @@ interface MeData {
   is_admin: boolean;
   manages: number;
   pending_for_me: number;
+  /** Days of hourly staff's overtime waiting for this person to approve or turn down. */
+  overtime_waiting?: number;
 }
 
 const KINDS = [
@@ -170,7 +175,7 @@ export function Hr() {
   if (error) return <ErrorState error={error} retry={reload} />;
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'me', label: 'Me' },
-    ...(me && (me.is_admin || me.manages || me.employee) ? [{ id: 'attendance' as Tab, label: 'Attendance' }] : []),
+    ...(me && (me.is_admin || me.manages || me.employee) ? [{ id: 'attendance' as Tab, label: 'Attendance', count: me.overtime_waiting || undefined }] : []),
     ...(me && (me.is_admin || me.manages) ? [{ id: 'team' as Tab, label: 'Team leave', count: me.pending_for_me || undefined }] : []),
     { id: 'away', label: 'Who’s away' },
     { id: 'people', label: 'People' },
@@ -185,7 +190,7 @@ export function Hr() {
       <TabBar aria-label="HR" value={tab} onChange={(t) => setParams(t === 'me' ? {} : { tab: t })} tabs={tabs} />
       {!me && <LoadingRows rows={4} />}
       {me && tab === 'me' && <MyHr me={me} currency={currency} />}
-      {me && tab === 'attendance' && <Attendance isAdmin={me.is_admin} manages={me.manages} myEmployeeId={me.employee?.id ?? null} />}
+      {me && tab === 'attendance' && <Attendance isAdmin={me.is_admin} manages={me.manages} myEmployeeId={me.employee?.id ?? null} overtimeWaiting={me.overtime_waiting ?? 0} />}
       {me && tab === 'settings' && <HrSettings />}
       {me && tab === 'team' && <TeamLeave isAdmin={me.is_admin} />}
       {me && tab === 'away' && <WhosAway />}
@@ -929,6 +934,7 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
   const hourly = data?.payslips?.filter((p) => p.hours) ?? [];
   const stale = hourly.filter((p) => p.hours_changed);
   const missed = hourly.filter((p) => p.missed_clock_outs);
+  const waiting = hourly.filter((p) => p.pending_overtime_minutes);
   return (
     <SidePanel open onClose={onClose} title={data ? `Payroll · ${monthLabel(data.period)}` : 'Payroll'} eyebrow="HR" aria-label="Payroll" className="data-[side=right]:sm:max-w-2xl">
       {error && <ErrorState error={error} />}
@@ -986,6 +992,11 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                 Attendance
               </a>
               , then recalculate hours.
+            </Callout>
+          )}
+          {data.status === 'draft' && waiting.length > 0 && (
+            <Callout tone="warning" title="Overtime waiting for approval" action={<Link to="/hr?tab=attendance&view=overtime" className={buttonVariants({ variant: 'outline', size: 'sm' })}>Review overtime</Link>}>
+              {waiting.map((p) => `${p.employee.name} (${duration(p.pending_overtime_minutes!)})`).join(', ')}. Overtime isn’t paid until it’s approved, and this payroll can’t be approved until it’s decided. Then recalculate hours.
             </Callout>
           )}
           {data.status === 'draft' && stale.length > 0 && !missed.length && (

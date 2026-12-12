@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
@@ -64,7 +64,7 @@ interface Schedule {
 }
 interface ClockData {
   employee: { id: string; name: string; has_kiosk_pin: boolean } | null;
-  pay?: { hourly_rate_cents: number; overtime_percent: number; week_cents: number; leave_minutes?: number; holiday_minutes?: number } | null;
+  pay?: { hourly_rate_cents: number; overtime_percent: number; week_cents: number; leave_minutes?: number; holiday_minutes?: number; pending_overtime_minutes?: number } | null;
   timezone: string;
   grace_minutes?: number;
   today: string;
@@ -260,6 +260,7 @@ export function ClockCard() {
           {data.pay && (
             <span title={`At ${formatMoney(data.pay.hourly_rate_cents, currency)} an hour, overtime ×${data.pay.overtime_percent / 100}, before allowances and deductions`}>
               <strong className="tabular-nums">{formatMoney(data.pay.week_cents, currency)}</strong> <span className="text-muted-foreground">earned this week{data.pay.leave_minutes || data.pay.holiday_minutes ? `, with ${[data.pay.leave_minutes ? `${duration(data.pay.leave_minutes)} paid leave` : '', data.pay.holiday_minutes ? `${duration(data.pay.holiday_minutes)} holiday` : ''].filter(Boolean).join(' and ')}` : ''}</span>
+              {!!data.pay.pending_overtime_minutes && <span className="text-muted-foreground"> · {duration(data.pay.pending_overtime_minutes)} overtime waiting for approval</span>}
             </span>
           )}
           <Button size="sm" variant="link" className="ml-auto h-auto px-0" onClick={() => setPinOpen(true)}>
@@ -334,10 +335,13 @@ function PinForm({ onDone }: { onDone: (ok: boolean) => void }) {
 // ---------- Attendance (register and monthly report) ----------
 
 /** The attendance tab: a daily register and monthly report for managers, your own month for everyone else. */
-export function Attendance({ isAdmin, manages, myEmployeeId }: { isAdmin: boolean; manages: number; myEmployeeId: string | null }) {
+export function Attendance({ isAdmin, manages, myEmployeeId, overtimeWaiting = 0 }: { isAdmin: boolean; manages: number; myEmployeeId: string | null; overtimeWaiting?: number }) {
   const { me } = useSession();
   const canRegister = isAdmin || manages > 0;
-  const [view, setView] = useState<'day' | 'month'>(canRegister ? 'day' : 'month');
+  const [params, setParams] = useSearchParams();
+  const asked = params.get('view');
+  const view: 'day' | 'month' | 'overtime' = canRegister && (asked === 'month' || asked === 'overtime') ? asked : canRegister ? 'day' : 'month';
+  const setView = (v: 'day' | 'month' | 'overtime') => setParams(v === 'day' ? { tab: 'attendance' } : { tab: 'attendance', view: v }, { replace: true });
   const canKiosk = ['lead', 'admin', 'owner'].includes(me!.role);
   return (
     <div className="flex flex-col gap-4">
@@ -350,6 +354,19 @@ export function Attendance({ isAdmin, manages, myEmployeeId }: { isAdmin: boolea
             options={[
               { value: 'day', label: 'Daily register' },
               { value: 'month', label: 'Monthly report' },
+              {
+                value: 'overtime',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    Overtime
+                    {overtimeWaiting > 0 && (
+                      <span className="rounded-full bg-warning-soft px-1.5 text-xs font-semibold text-warning tabular-nums" aria-label={`${overtimeWaiting} waiting`}>
+                        {overtimeWaiting}
+                      </span>
+                    )}
+                  </span>
+                ),
+              },
             ]}
           />
         )}
@@ -359,8 +376,194 @@ export function Attendance({ isAdmin, manages, myEmployeeId }: { isAdmin: boolea
           </Link>
         )}
       </div>
-      {canRegister && view === 'day' ? <DailyRegister isAdmin={isAdmin} /> : <MonthReport team={canRegister} employeeId={canRegister ? null : myEmployeeId} />}
+      {view === 'overtime' ? <OvertimeQueue /> : canRegister && view === 'day' ? <DailyRegister isAdmin={isAdmin} /> : <MonthReport team={canRegister} employeeId={canRegister ? null : myEmployeeId} />}
     </div>
+  );
+}
+
+// ---------- Overtime approval ----------
+
+interface OvertimeRow {
+  employee: { id: string; name: string; job_title: string; user_id: string | null };
+  schedule: Schedule;
+  date: string;
+  worked_minutes: number;
+  overtime_minutes: number;
+  approved_minutes: number;
+  declined_minutes: number;
+  pending_minutes: number;
+  first_in: string | null;
+  last_out: string | null;
+  holiday: string | null;
+  decision: { note: string; decided_by_name: string; decided_at: string } | null;
+  settled: boolean;
+}
+type Decide = { mode: 'part' | 'decline'; row: OvertimeRow } | null;
+
+/** Hourly staff's overtime, day by day: approve it (all or part) to pay it at the overtime rate, or turn it down. */
+function OvertimeQueue() {
+  const act = useAction();
+  const confirm = useConfirm();
+  const [status, setStatus] = useState<'waiting' | 'decided'>('waiting');
+  const [deciding, setDeciding] = useState<Decide>(null);
+  const { data, error, reload } = useApi<{ approval: boolean; timezone: string; from: string; to: string; rows: OvertimeRow[] }>(`/hr/overtime?status=${status}`, [status]);
+  useRealtime((e) => e.type === 'hr.updated' && reload());
+  if (error) return <ErrorState error={error} retry={reload} />;
+  if (!data) return <LoadingRows rows={4} />;
+  if (!data.approval) {
+    return (
+      <Callout tone="neutral" action={<Link to="/hr?tab=settings" className={buttonVariants({ variant: 'outline', size: 'sm' })}>HR settings</Link>}>
+        Overtime approval is off: hourly staff are paid for overtime as soon as they work it. Turn it on in HR settings to approve overtime before payroll.
+      </Callout>
+    );
+  }
+  const decide = (decision: 'approve' | 'decline' | 'reopen', rows: OvertimeRow[], extra: { minutes?: number; note?: string } = {}) =>
+    act(
+      () => api.post('/hr/overtime/decisions', { decision, note: extra.note ?? '', items: rows.map((r) => ({ employeeId: r.employee.id, date: r.date, ...(extra.minutes !== undefined ? { minutes: extra.minutes } : {}) })) }),
+      decision === 'approve' ? (rows.length === 1 ? `Approved ${rows[0].employee.name}’s overtime` : `Approved ${rows.length} days of overtime`) : decision === 'decline' ? `Turned down ${rows[0].employee.name}’s overtime` : 'Reopened',
+    ).then((ok) => (ok && reload(), ok));
+  const total = data.rows.reduce((n, r) => n + r.pending_minutes, 0);
+  return (
+    <section aria-label="Overtime" className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          aria-label="Show overtime"
+          value={status}
+          onChange={setStatus}
+          options={[
+            { value: 'waiting', label: 'Waiting' },
+            { value: 'decided', label: 'Decided' },
+          ]}
+        />
+        <p className="text-sm text-muted-foreground">
+          Since {dateLabel(data.from)}. {status === 'waiting' ? 'Overtime is paid at the overtime rate once approved, and payroll waits until it’s decided.' : 'Reopen a day to decide again, until its payroll is approved.'}
+        </p>
+        {status === 'waiting' && data.rows.length > 1 && (
+          <Button
+            size="sm"
+            className="ml-auto"
+            onClick={async () => {
+              if (await confirm({ title: `Approve all ${duration(total)} of overtime?`, description: `${data.rows.length} days, for ${new Set(data.rows.map((r) => r.employee.id)).size} people. Each is paid at the overtime rate.`, confirmLabel: 'Approve all' })) await decide('approve', data.rows);
+            }}
+          >
+            <Icon name="check" data-icon="inline-start" /> Approve all
+          </Button>
+        )}
+      </div>
+      {!data.rows.length && (
+        <EmptyState icon="clock" title={status === 'waiting' ? 'No overtime waiting' : 'Nothing decided yet'}>
+          {status === 'waiting' ? 'When hourly staff work past their scheduled hours, or on a day off or holiday, the extra time shows up here for you to approve.' : 'Overtime you approve or turn down shows up here.'}
+        </EmptyState>
+      )}
+      {!!data.rows.length && (
+        <ul className="flex flex-col divide-y rounded-2xl border bg-card">
+          {data.rows.map((r) => {
+            const partly = r.approved_minutes > 0 && r.declined_minutes > 0;
+            return (
+              <li key={`${r.employee.id}|${r.date}`} className="overtime-row flex flex-wrap items-center gap-x-4 gap-y-2 p-3">
+                <Avatar user={{ name: r.employee.name, color: 'mint' }} size="sm" />
+                <div className="flex min-w-0 flex-1 basis-40 flex-col">
+                  <span className="truncate font-medium">{r.employee.name}</span>
+                  <span className="text-sm text-muted-foreground">
+                    {dateLabel(r.date)}
+                    {r.holiday ? ` · ${r.holiday}` : !r.schedule.days.includes(new Date(`${r.date}T00:00:00Z`).getUTCDay()) ? ' · day off' : ''} · {clockTime(r.first_in, data.timezone)}–{clockTime(r.last_out, data.timezone)} · {duration(r.worked_minutes)} worked
+                  </span>
+                  {r.decision && (
+                    <span className="text-xs text-muted-foreground">
+                      {r.decision.decided_by_name ? `${r.decision.decided_by_name}` : 'Decided'}
+                      {r.decision.note ? `: “${r.decision.note}”` : ''}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-col items-start sm:items-end">
+                  {r.pending_minutes > 0 ? (
+                    <strong className="tabular-nums">
+                      {duration(r.pending_minutes)} overtime{r.pending_minutes < r.overtime_minutes ? ' more' : ''}
+                    </strong>
+                  ) : (
+                    <span className="tabular-nums">{duration(r.overtime_minutes)} overtime</span>
+                  )}
+                  {r.decision && (
+                    <Pill tone={partly ? 'warning' : r.approved_minutes ? 'success' : 'danger'}>
+                      {partly ? `${duration(r.approved_minutes)} approved` : r.approved_minutes ? 'Approved' : 'Turned down'}
+                    </Pill>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {status === 'waiting' ? (
+                    <>
+                      <Button size="sm" onClick={() => decide('approve', [r])} aria-label={`Approve ${r.employee.name}’s overtime on ${dateLabel(r.date)}`}>
+                        Approve
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => setDeciding({ mode: 'part', row: r })} aria-label={`Approve part of ${r.employee.name}’s overtime on ${dateLabel(r.date)}`}>
+                        Part
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setDeciding({ mode: 'decline', row: r })} aria-label={`Turn down ${r.employee.name}’s overtime on ${dateLabel(r.date)}`}>
+                        Turn down
+                      </Button>
+                    </>
+                  ) : r.settled ? (
+                    <span className="text-xs text-muted-foreground">Payroll approved</span>
+                  ) : (
+                    <Button size="sm" variant="outline" onClick={() => decide('reopen', [r])} aria-label={`Reopen ${r.employee.name}’s overtime on ${dateLabel(r.date)}`}>
+                      Reopen
+                    </Button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <Modal open={!!deciding} onClose={() => setDeciding(null)} title={deciding?.mode === 'part' ? 'Approve part of the overtime' : 'Turn down overtime'}>
+        {deciding && <DecideForm key={`${deciding.mode}${deciding.row.employee.id}${deciding.row.date}`} deciding={deciding} onDone={async (minutes, note) => (await decide(deciding.mode === 'part' ? 'approve' : 'decline', [deciding.row], { minutes, note })) && setDeciding(null)} onCancel={() => setDeciding(null)} />}
+      </Modal>
+    </section>
+  );
+}
+
+function DecideForm({ deciding, onDone, onCancel }: { deciding: NonNullable<Decide>; onDone: (minutes: number | undefined, note: string) => void; onCancel: () => void }) {
+  const r = deciding.row;
+  const [hours, setHours] = useState(String(Math.floor(r.overtime_minutes / 60)));
+  const [mins, setMins] = useState(String(r.overtime_minutes % 60));
+  const [note, setNote] = useState('');
+  const minutes = Number(hours || 0) * 60 + Number(mins || 0);
+  const tooMuch = minutes > r.overtime_minutes;
+  return (
+    <form
+      className="flex flex-col gap-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (deciding.mode === 'part' && tooMuch) return;
+        onDone(deciding.mode === 'part' ? minutes : undefined, note);
+      }}
+    >
+      <p className="text-sm text-muted-foreground">
+        {r.employee.name}, {dateLabel(r.date)}: {duration(r.overtime_minutes)} of overtime.{' '}
+        {deciding.mode === 'part' ? 'The rest is turned down.' : 'It won’t be paid at the overtime rate.'}
+      </p>
+      {deciding.mode === 'part' && (
+        <FormField label="Overtime to approve" error={tooMuch ? `At most ${duration(r.overtime_minutes)}` : undefined}>
+          <div className="flex items-center gap-2">
+            <Input inputMode="numeric" aria-label="Hours" className="w-16" value={hours} onChange={(e) => setHours(e.target.value.replace(/\D/g, '').slice(0, 2))} />
+            <span className="text-sm text-muted-foreground">h</span>
+            <Input inputMode="numeric" aria-label="Minutes" className="w-16" value={mins} onChange={(e) => setMins(e.target.value.replace(/\D/g, '').slice(0, 2))} />
+            <span className="text-sm text-muted-foreground">min</span>
+          </div>
+        </FormField>
+      )}
+      <FormField label="Note (optional)" hint={r.employee.user_id ? 'They’re told what you decided, with this note.' : undefined}>
+        <Input maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} placeholder={deciding.mode === 'part' ? 'e.g. Only the stock count was agreed' : 'e.g. Not agreed in advance'} />
+      </FormField>
+      <FormActions>
+        <Button type="button" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button type="submit" variant={deciding.mode === 'decline' ? 'destructive' : 'default'} disabled={deciding.mode === 'part' && (tooMuch || Number(mins) > 59)}>
+          {deciding.mode === 'part' ? `Approve ${duration(Math.min(minutes, r.overtime_minutes))}` : 'Turn down'}
+        </Button>
+      </FormActions>
+    </form>
   );
 }
 
@@ -896,6 +1099,8 @@ export function HrSettings() {
   const [tz, setTz] = useState<string | null>(null);
   const [grace, setGrace] = useState<string | null>(null);
   const [overtime, setOvertime] = useState<string | null>(null);
+  const [approval, setApproval] = useState<boolean | null>(null);
+  const [declined, setDeclined] = useState<'regular' | 'unpaid' | null>(null);
   const [hDate, setHDate] = useState('');
   const [hName, setHName] = useState('');
   useRealtime((e) => e.type === 'hr.updated' && (reload(), reloadHolidays()));
@@ -911,7 +1116,9 @@ export function HrSettings() {
   const graceValue = grace ?? String(data.grace_minutes);
   const overtimeValue = overtime ?? String(data.overtime_percent);
   const overtimeOk = Number(overtimeValue) >= 100 && Number(overtimeValue) <= 300;
-  const dirty = tzValue !== data.timezone || Number(graceValue) !== data.grace_minutes || Number(overtimeValue) !== data.overtime_percent;
+  const approvalValue = approval ?? data.overtime_approval;
+  const declinedValue = declined ?? data.declined_overtime;
+  const dirty = tzValue !== data.timezone || Number(graceValue) !== data.grace_minutes || Number(overtimeValue) !== data.overtime_percent || approvalValue !== data.overtime_approval || declinedValue !== data.declined_overtime;
   const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-2">
@@ -926,7 +1133,9 @@ export function HrSettings() {
           className="flex flex-col gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (await act(() => api.patch('/hr/settings', { timezone: tzValue, graceMinutes: Number(graceValue), overtimePercent: Number(overtimeValue) }), 'HR settings saved')) {
+            if (await act(() => api.patch('/hr/settings', { timezone: tzValue, graceMinutes: Number(graceValue), overtimePercent: Number(overtimeValue), overtimeApproval: approvalValue, declinedOvertime: declinedValue }), 'HR settings saved')) {
+              setApproval(null);
+              setDeclined(null);
               setTz(null);
               setGrace(null);
               setOvertime(null);
@@ -948,6 +1157,25 @@ export function HrSettings() {
           <FormField label="Overtime pay (% of the hourly rate)" hint="For hourly staff: time beyond their working day, and any time on a day off or a holiday. 150 is time and a half." error={overtimeOk ? undefined : 'Between 100 and 300'}>
             <Input inputMode="numeric" className="w-28" value={overtimeValue} onChange={(e) => setOvertime(e.target.value.replace(/\D/g, '').slice(0, 3))} />
           </FormField>
+          <CheckboxField
+            label="Overtime needs approval before payroll"
+            description="A manager or admin approves hourly staff’s overtime day by day, in Attendance → Overtime. Until then it isn’t paid, and payroll can’t be approved."
+            checked={approvalValue}
+            onCheckedChange={setApproval}
+          />
+          {approvalValue && (
+            <FormField label="Overtime that’s turned down">
+              <Segmented
+                aria-label="Overtime that’s turned down"
+                value={declinedValue}
+                onChange={setDeclined}
+                options={[
+                  { value: 'regular', label: 'Paid at the normal rate' },
+                  { value: 'unpaid', label: 'Not paid' },
+                ]}
+              />
+            </FormField>
+          )}
           <FormActions>
             <Button type="submit" disabled={!dirty || !tzValue || Number(graceValue) > 120 || !overtimeOk}>
               Save

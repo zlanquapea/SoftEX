@@ -123,6 +123,21 @@ export function hrRouter(ctx: Ctx) {
     return { follows_policy: follows, service_year, year: Number(year), allowance, taken: sum('annual', 'approved'), pending: sum('annual', 'pending'), remaining: allowance - sum('annual', 'approved') - sum('annual', 'pending'), sick_taken: sum('sick', 'approved') };
   };
 
+  /** Days of hourly staff's overtime (since the start of last month) waiting for this person to decide. */
+  const overtimeWaiting = async (auth: Auth, reports: string[]) => {
+    if (!isAdmin(auth) && !reports.length) return 0;
+    const ws = await db.get('SELECT hr_overtime_approval FROM workspaces WHERE id = ?', auth.workspaceId);
+    if (!Number(ws?.hr_overtime_approval ?? 1)) return 0;
+    const team = new Set(reports);
+    const people = (await db.all("SELECT * FROM employees WHERE workspace_id = ? AND pay_type = 'hourly' AND hourly_rate_cents > 0", auth.workspaceId)).filter((e) => isAdmin(auth) || (team.has(e.id) && e.user_id !== auth.userId));
+    const t = today();
+    const first = new Date(Date.UTC(Number(t.slice(0, 4)), Number(t.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
+    const settled = new Set((await db.all("SELECT s.employee_id, r.period FROM payslips s JOIN payroll_runs r ON r.id = s.run_id WHERE r.workspace_id = ? AND r.status <> 'draft'", auth.workspaceId)).map((x) => `${x.employee_id}|${x.period}`));
+    let n = 0;
+    for (const e of people) n += (await payableHours(db, auth.workspaceId, e, first, t)).overtime_days.filter((d) => d.pending_minutes > 0 && !settled.has(`${e.id}|${d.date.slice(0, 7)}`)).length;
+    return n;
+  };
+
   // ----- Overview for the signed-in person -----
 
   r.get('/hr/me', async (req, res) => {
@@ -136,6 +151,7 @@ export function hrRouter(ctx: Ctx) {
       balance: me ? await balance(me) : null,
       is_admin: isAdmin(auth),
       manages: reports.length,
+      overtime_waiting: await overtimeWaiting(auth, reports),
       pending_for_me: isAdmin(auth)
         ? Number((await db.get("SELECT COUNT(*) AS n FROM leave_requests WHERE workspace_id = ? AND status = 'pending'", auth.workspaceId))!.n)
         : reports.length
@@ -449,6 +465,7 @@ export function hrRouter(ctx: Ctx) {
           overtime_minutes: Number(s.overtime_minutes ?? 0),
           leave_minutes: Number(s.leave_minutes ?? 0),
           holiday_minutes: Number(s.holiday_minutes ?? 0),
+          declined_overtime_minutes: Number(s.declined_overtime_minutes ?? 0),
           overtime_percent: Number(s.overtime_percent ?? 150),
         };
   /** The payslip columns for an hourly person's hours. */
@@ -458,10 +475,11 @@ export function hrRouter(ctx: Ctx) {
     overtime_minutes: h.hours.overtime_minutes,
     leave_minutes: h.hours.leave_minutes,
     holiday_minutes: h.hours.holiday_minutes,
+    declined_overtime_minutes: h.hours.declined_overtime_minutes,
     overtime_percent: h.pct,
   });
   const sameHours = (h: Awaited<ReturnType<typeof hourlyPay>>['hours'], s: Row) =>
-    h.regular_minutes === Number(s.regular_minutes) && h.overtime_minutes === Number(s.overtime_minutes) && h.leave_minutes === Number(s.leave_minutes ?? 0) && h.holiday_minutes === Number(s.holiday_minutes ?? 0);
+    h.regular_minutes === Number(s.regular_minutes) && h.overtime_minutes === Number(s.overtime_minutes) && h.leave_minutes === Number(s.leave_minutes ?? 0) && h.holiday_minutes === Number(s.holiday_minutes ?? 0) && h.declined_overtime_minutes === Number(s.declined_overtime_minutes ?? 0);
 
   /** Hourly people's pay for a month, from their attendance. */
   const hourlyPay = async (workspaceId: string, e: Row, period: string) => {
@@ -500,6 +518,8 @@ export function hrRouter(ctx: Ctx) {
         // Attendance changed since these hours were taken, or there are clock-ins with no clock-out.
         hours_changed: live.has(s.id) ? !sameHours(live.get(s.id)!.hours, s) : false,
         missed_clock_outs: live.get(s.id)?.hours.missed_clock_outs ?? 0,
+        // Overtime nobody has approved or turned down yet: not paid, and the payroll can't be approved until it's decided.
+        pending_overtime_minutes: live.get(s.id)?.hours.pending_overtime_minutes ?? 0,
       })),
     };
   };
@@ -626,6 +646,8 @@ export function hrRouter(ctx: Ctx) {
       const current = await serializeRun(run);
       const missed = current.payslips.filter((p) => p.missed_clock_outs > 0);
       if (missed.length) throw badRequest(`${missed.map((p) => p.employee.name).join(', ')} ${missed.length === 1 ? 'has' : 'have'} clock-ins with no clock-out this month. Fix them in Attendance, then recalculate hours.`);
+      const waiting = current.payslips.filter((p) => p.pending_overtime_minutes > 0);
+      if (waiting.length) throw badRequest(`${waiting.map((p) => p.employee.name).join(', ')} ${waiting.length === 1 ? 'has' : 'have'} overtime waiting for approval this month. Approve or turn it down in Attendance → Overtime, then recalculate hours.`);
       if (current.payslips.some((p) => p.hours_changed)) throw badRequest('Attendance has changed since these hours were taken. Recalculate hours first.');
     }
     let expenseId: string | null = null;

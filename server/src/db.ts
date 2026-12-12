@@ -1271,6 +1271,23 @@ CREATE TABLE IF NOT EXISTS holidays (
   name TEXT NOT NULL,
   UNIQUE (workspace_id, date)
 );
+
+-- Overtime decisions for hourly staff, one per person per day. overtime_minutes is the overtime the
+-- decider saw; approved_minutes of it are paid at the overtime rate (0 = turned down). Overtime that
+-- turns up beyond what was seen waits for a new decision.
+CREATE TABLE IF NOT EXISTS overtime_decisions (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  work_date TEXT NOT NULL,
+  overtime_minutes INTEGER NOT NULL,
+  approved_minutes INTEGER NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  decided_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decided_at TEXT NOT NULL,
+  UNIQUE (employee_id, work_date)
+);
+CREATE INDEX IF NOT EXISTS idx_overtime_ws ON overtime_decisions(workspace_id, work_date);
 `;
 
 /**
@@ -1372,6 +1389,12 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   ['employees', 'leave_follows_policy', 'INTEGER NOT NULL DEFAULT 0'],
   ['payslips', 'leave_minutes', 'INTEGER'],
   ['payslips', 'holiday_minutes', 'INTEGER'],
+  // Overtime approval for hourly staff: whether overtime needs a decision before it's paid at the
+  // overtime rate, what happens to overtime that's turned down ('regular' rate or 'unpaid'), and the
+  // turned-down minutes behind a payslip.
+  ['workspaces', 'hr_overtime_approval', 'INTEGER NOT NULL DEFAULT 1'],
+  ['workspaces', 'hr_declined_overtime', "TEXT NOT NULL DEFAULT 'regular'"],
+  ['payslips', 'declined_overtime_minutes', 'INTEGER'],
   // A forward is a copy: what the original said, who wrote it and when, frozen at the time it was forwarded.
   ['messages', 'forward_snapshot', 'TEXT'],
   // The sender's own id for a message, so a retried send after a lost response doesn't post it twice.
