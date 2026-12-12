@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, type Me } from '../api';
 import { Callout, FormError, FormField, Loading, PasswordInput } from '@/components/kit';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -103,7 +103,7 @@ export function Login() {
             onClick={() => (ssoMode ? setSsoMode(false) : (setSsoMode(true), setError('')))}>
             {ssoMode ? 'Use a password instead' : 'Sign in with SSO'}
           </Button>
-          <Link to="/forgot-password" className={LINK}>
+          <Link to="/forgot-password" state={{ email }} className={LINK}>
             Forgot password?
           </Link>
         </div>
@@ -340,7 +340,9 @@ export function MfaSetup({ required = false, onDone }: { required?: boolean; onD
 }
 
 export function ForgotPassword() {
-  const [email, setEmail] = useState('');
+  // The address typed on the sign-in page comes along, so it needn't be typed twice.
+  const typed = (useLocation().state as { email?: unknown } | null)?.email;
+  const [email, setEmail] = useState(typeof typed === 'string' ? typed : '');
   const [sent, setSent] = useState(false);
   const [error, setError] = useState('');
   return (

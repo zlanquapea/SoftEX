@@ -47,7 +47,16 @@ test('CRM: add a company, a contact and a deal, log a call, and win it', async (
   await expect(deal.getByText('Won', { exact: true }).first()).toBeVisible();
   await page.keyboard.press('Escape');
   await page.getByRole('tab', { name: /^Pipeline/ }).click();
-  await expect(page.getByRole('listitem', { name: /^Won:/ }).getByRole('button', { name: new RegExp(`Irrigation pumps ${id}`) })).toBeVisible();
+  const card = (stage: RegExp) => page.getByRole('listitem', { name: stage }).getByRole('button', { name: new RegExp(`Irrigation pumps ${id}`) });
+  await expect(card(/^Won:/)).toBeVisible();
+
+  // Alt + arrow moves a focused deal between stages, and focus follows it.
+  await card(/^Won:/).focus();
+  await page.keyboard.press('Alt+ArrowLeft');
+  await expect(card(/^Negotiation:/)).toBeFocused();
+  await expect(page.getByText('Moved to Negotiation')).toBeVisible();
+  await page.keyboard.press('Alt+ArrowRight');
+  await expect(card(/^Won:/)).toBeFocused();
   noErrors();
 });
 

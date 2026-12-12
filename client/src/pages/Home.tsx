@@ -7,7 +7,7 @@ import { useShell } from '../components/Layout';
 import { QuickAddTask } from '../components/QuickAddTask';
 import { TaskRow } from '../components/TaskDrawer';
 import { AppGrid, useAppStatus } from '../components/AppLauncher';
-import { ErrorState, FormField, Loading, Modal, Page, PageHeader, Panel, SwitchField, useAction } from '@/components/kit';
+import { ErrorState, FormField, Modal, Page, PageHeader, PageSkeleton, Panel, SwitchField, useAction } from '@/components/kit';
 import { ProjectCard } from '../components/ProjectCard';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -167,7 +167,7 @@ export function Home() {
   };
 
   if (error) return <ErrorState error={error} retry={reload} />;
-  if (!data) return <Loading />;
+  if (!data) return <PageSkeleton stats={4} label="Loading Home" />;
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { Avatar } from '../components/Avatar';
@@ -6,6 +6,7 @@ import { Icon } from '../components/Icon';
 import { timeAgo } from '../format';
 import { useApi, useRealtime } from '../hooks';
 import { centsToInput, formatMoney, parseMoney } from '../money';
+import { burstFrom } from '../motion';
 import { usePeople, useSession } from '../session';
 import {
   DatePicker,
@@ -198,14 +199,32 @@ function Pipeline({ currency, onOpen }: { currency: string; onOpen: (id: string)
   const { data: deals, error, reload } = useApi<Deal[]>(`/crm/deals${mine === 'me' ? '?ownerId=me' : ''}`);
   const [list, setList] = useState<Deal[] | null>(null);
   const [over, setOver] = useState<Stage | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [landed, setLanded] = useState<string | null>(null);
   useEffect(() => setList(deals ?? null), [deals]);
+  // A deal moved from the keyboard keeps focus, even when the board re-renders with fresh data.
+  const refocus = useRef<{ id: string; until: number } | null>(null);
+  useEffect(() => {
+    const r = refocus.current;
+    if (!r || Date.now() > r.until) return;
+    const card = document.querySelector<HTMLElement>(`[data-deal="${r.id}"]`);
+    if (card && document.activeElement !== card && (!document.activeElement || document.activeElement === document.body)) card.focus();
+  });
   useRealtime((e) => e.type === 'crm.updated' && reload());
   const shown = (list ?? []).filter((d) => !q || `${d.title} ${d.company?.name ?? ''} ${d.contact?.name ?? ''}`.toLowerCase().includes(q.toLowerCase()));
 
-  const move = async (id: string, stage: Stage) => {
+  const move = async (id: string, stage: Stage, focusAfter = false) => {
     const deal = list?.find((d) => d.id === id);
     if (!deal || deal.stage === stage) return;
     setList((l) => l!.map((d) => (d.id === id ? { ...d, stage } : d)));
+    setLanded(id);
+    // Once the card has moved column: keep focus on it, and celebrate a win.
+    if (focusAfter) refocus.current = { id, until: Date.now() + 3000 };
+    requestAnimationFrame(() => {
+      const card = document.querySelector<HTMLElement>(`[data-deal="${id}"]`);
+      if (card && focusAfter) card.focus();
+      if (card && stage === 'won') burstFrom(card, 28);
+    });
     if (!(await act(() => api.patch(`/crm/deals/${id}`, { stage }), `Moved to ${stageLabel(stage)}`))) reload();
   };
 
@@ -215,7 +234,9 @@ function Pipeline({ currency, onOpen }: { currency: string; onOpen: (id: string)
       <div className="flex flex-wrap items-center gap-2">
         <SearchField value={q} onChange={setQ} placeholder="Find a deal" />
         <Segmented aria-label="Whose deals" value={mine} onChange={setMine} options={[{ value: 'all', label: 'Everyone' }, { value: 'me', label: 'Mine' }]} />
-        <p className="ml-auto text-xs text-muted-foreground max-sm:hidden">Drag a deal to another stage, or open it to move it.</p>
+        <p className="ml-auto text-xs text-muted-foreground max-sm:hidden">
+          Drag a deal to another stage, or press <kbd className="rounded border bg-background px-1 font-mono text-foreground">Alt</kbd> + <kbd className="rounded border bg-background px-1 font-mono text-foreground">←</kbd>/<kbd className="rounded border bg-background px-1 font-mono text-foreground">→</kbd> on a deal.
+        </p>
       </div>
       {!list && <LoadingRows rows={3} />}
       {list && (
@@ -229,11 +250,20 @@ function Pipeline({ currency, onOpen }: { currency: string; onOpen: (id: string)
                   key={s.id}
                   aria-label={`${s.label}: ${inStage.length} deal${inStage.length === 1 ? '' : 's'}, ${formatMoney(total, currency)}`}
                   className={cn('flex min-h-48 flex-col gap-2 rounded-2xl border bg-muted/30 p-2 transition-colors', over === s.id && 'border-primary bg-accent/50')}
-                  onDragOver={(e) => (e.preventDefault(), setOver(s.id))}
-                  onDragLeave={() => setOver((o) => (o === s.id ? null : o))}
+                  onDragOver={(e) => {
+                    if (!dragging) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    setOver(s.id);
+                  }}
+                  onDragLeave={(e) => {
+                    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                    setOver((o) => (o === s.id ? null : o));
+                  }}
                   onDrop={(e: DragEvent) => {
                     e.preventDefault();
                     setOver(null);
+                    setDragging(null);
                     const id = e.dataTransfer.getData('text/deal');
                     if (id) void move(id, s.id);
                   }}
@@ -250,9 +280,27 @@ function Pipeline({ currency, onOpen }: { currency: string; onOpen: (id: string)
                         <button
                           type="button"
                           draggable
-                          onDragStart={(e) => e.dataTransfer.setData('text/deal', d.id)}
+                          data-deal={d.id}
+                          aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData('text/deal', d.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            setDragging(d.id);
+                          }}
+                          onDragEnd={() => (setDragging(null), setOver(null))}
+                          onAnimationEnd={() => landed === d.id && setLanded(null)}
+                          onKeyDown={(e) => {
+                            if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+                            e.preventDefault();
+                            const i = STAGES.findIndex((x) => x.id === s.id) + (e.key === 'ArrowRight' ? 1 : -1);
+                            if (STAGES[i]) void move(d.id, STAGES[i].id, true);
+                          }}
                           onClick={() => onOpen(d.id)}
-                          className="deal-card flex w-full flex-col gap-1.5 rounded-xl border bg-card p-3 text-left shadow-xs transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          className={cn(
+                            'deal-card flex w-full flex-col gap-1.5 rounded-xl border bg-card p-3 text-left shadow-xs transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                            dragging === d.id && 'is-dragging',
+                            landed === d.id && 'is-landed',
+                          )}
                         >
                           <span className="text-sm font-medium">{d.title}</span>
                           {(d.company || d.contact) && <span className="truncate text-xs text-muted-foreground">{[d.company?.name, d.contact?.name].filter(Boolean).join(' · ')}</span>}
@@ -269,7 +317,12 @@ function Pipeline({ currency, onOpen }: { currency: string; onOpen: (id: string)
                       </li>
                     ))}
                   </ul>
-                  {!inStage.length && <p className="px-1 py-4 text-center text-xs text-muted-foreground">No deals here</p>}
+                  {over === s.id && dragging && list.find((d) => d.id === dragging)?.stage !== s.id && (
+                    <div className="deal-drop-slot rounded-xl border-2 border-dashed border-primary/50 bg-primary/5 py-5 text-center text-xs font-medium text-primary" aria-hidden="true">
+                      Drop to move to {s.label}
+                    </div>
+                  )}
+                  {!inStage.length && !(over === s.id && dragging) && <p className="px-1 py-4 text-center text-xs text-muted-foreground">No deals here</p>}
                 </li>
               );
             })}

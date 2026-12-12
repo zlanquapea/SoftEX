@@ -12,7 +12,7 @@ import { QuickCreate } from './QuickCreate';
 import { TaskDrawer } from './TaskDrawer';
 import { AppSwitcher, useTrackRecentApp } from './AppLauncher';
 import { appForPath, visibleApps } from '../apps';
-import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, Loading, notify, StatusDot, useToast } from '@/components/kit';
+import { Callout, CountBadge, ErrorBoundary, Hint, IconButton, notify, PageSkeleton, StatusDot, useToast } from '@/components/kit';
 import { dueChipLabel } from '../quickAdd';
 import { AccountBanners } from './Plan';
 import { ROLE_LABEL, dateLabel, plainMentions } from '../format';
@@ -626,7 +626,7 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
         <AccountBanners />
         <div className="min-w-0 flex-1" ref={content}>
           <ErrorBoundary resetKey={location.pathname}>
-            <Suspense fallback={<Loading />}>{children}</Suspense>
+            <Suspense fallback={<PageSkeleton />}>{children}</Suspense>
           </ErrorBoundary>
         </div>
       </SidebarInset>

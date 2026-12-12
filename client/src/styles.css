@@ -2699,3 +2699,34 @@ body {
 .float {
   animation: float 3s ease-in-out infinite;
 }
+
+/* ---------- Loading ---------- */
+/* Loading states fade in after a short wait, so quick loads never flash a spinner. */
+.loading-late {
+  animation: fade-in 0.25s ease 0.18s backwards;
+}
+.skeleton {
+  background-image: linear-gradient(100deg, transparent 30%, color-mix(in oklab, var(--background) 55%, transparent) 50%, transparent 70%);
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  animation: skeleton-sweep 1.4s ease-in-out infinite;
+}
+@keyframes skeleton-sweep {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+
+/* ---------- CRM board ---------- */
+.deal-card {
+  transition: box-shadow 0.15s, opacity 0.15s, transform 0.15s var(--ease-out);
+}
+.deal-card.is-dragging {
+  opacity: 0.4;
+  transform: scale(0.97);
+}
+.deal-card.is-landed {
+  animation: pop-in 0.3s var(--ease-out);
+}
+.deal-drop-slot {
+  animation: fade-in 0.15s ease;
+}

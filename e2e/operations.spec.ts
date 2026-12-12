@@ -7,6 +7,8 @@ test('HR: a member asks for leave, their manager approves it, and the balance up
   const noErrors = trackErrors(page);
   await signIn(page, 'jordan@acme.test');
   await page.goto('/hr');
+  // Stat numbers count up when they appear: read the balance once they've settled.
+  await expect(page.locator('[data-counting]')).toHaveCount(0);
   const left = Number((await page.getByText(/^\d+(\.\d+)? days$/).first().textContent())!.split(' ')[0]);
   await page.getByRole('button', { name: 'Ask for leave' }).click();
   const dialog = page.getByRole('dialog', { name: 'Ask for leave' });

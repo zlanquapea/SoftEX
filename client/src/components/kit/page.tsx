@@ -182,7 +182,16 @@ export function CountUp({ value, duration = 700 }: { value: string | number; dur
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [text, parts, duration]);
-  return <>{shown}</>;
+  if (shown === text) return <>{text}</>;
+  // While counting, assistive tech (and anything reading the page) gets the final value only.
+  return (
+    <>
+      <span className="sr-only">{text}</span>
+      <span aria-hidden="true" data-counting="">
+        {shown}
+      </span>
+    </>
+  );
 }
 
 /** A number card: the headline figure, what it counts, and an optional change or hint. */

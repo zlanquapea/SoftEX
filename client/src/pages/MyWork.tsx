@@ -8,7 +8,7 @@ import { QuickAddTask } from '../components/QuickAddTask';
 import { TaskViewPanel } from '../components/TaskViews';
 import type { SavedView } from '../taskViews';
 import { ChevronRight } from 'lucide-react';
-import { DatePicker, EmptyState, ErrorState, Loading, Page, PageHeader, Pill, TabBar, notify, useAction } from '@/components/kit';
+import { DatePicker, EmptyState, ErrorState, LoadingRows, Page, PageHeader, Pill, TabBar, notify, useAction } from '@/components/kit';
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import { usePeople, useSession } from '../session';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
@@ -201,7 +201,7 @@ function MyWorkLists() {
   };
 
   if (error) return <ErrorState error={error} retry={reload} />;
-  if (!data) return <Loading />;
+  if (!data) return <LoadingRows rows={6} />;
   const total = SECTIONS.filter((s) => s.id !== 'done_recently').reduce((n, s) => n + (data[s.id] ?? []).length, 0);
 
   return (
