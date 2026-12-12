@@ -123,3 +123,40 @@ test('Org chart, HR settings and holidays fit on a phone', async ({ browser }) =
   noErrors();
   await context.close();
 });
+
+test('Leave policy by years of service, and paid time off for hourly staff', async ({ page }) => {
+  const noErrors = trackErrors(page);
+  await signIn(page, 'alex@acme.test');
+  await page.goto('/hr?tab=settings');
+  const policy = page.getByRole('region', { name: 'Leave policy' });
+  await expect(policy.getByRole('button', { name: 'By years of service' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(policy.getByText('Year 1: 14 days · Year 2: 16 days · Years 3–4: 18 days · Year 5 onward: 21 days.', { exact: false })).toBeVisible();
+  await expect(policy.getByText(/7 people follow the policy/)).toBeVisible();
+  // Editing a step updates the summary straight away; nothing is saved until Save.
+  await policy.getByLabel('Step 1: days a year').fill('12');
+  await policy.getByRole('button', { name: 'Add a step' }).click();
+  await policy.getByLabel('Step 5: from year').fill('10');
+  await policy.getByLabel('Step 5: days a year').fill('25');
+  await expect(policy.getByText(/Year 1: 12 days .* Years 5–9: 21 days · Year 10 onward: 25 days/)).toBeVisible();
+  await policy.getByLabel('Step 5: from year').fill('3');
+  await expect(policy.getByText('Already listed')).toBeVisible();
+  await expect(policy.getByRole('button', { name: 'Save' })).toBeDisabled();
+  await policy.getByRole('button', { name: 'Undo changes' }).click();
+  await expect(policy.getByLabel('Step 1: days a year')).toHaveValue('14');
+
+  const pay = page.getByRole('region', { name: 'Paid time off for hourly staff' });
+  await expect(pay.getByRole('checkbox', { name: 'Annual leave' })).toBeChecked();
+  await expect(pay.getByRole('checkbox', { name: 'Other leave' })).not.toBeChecked();
+  await expect(pay.getByRole('checkbox', { name: 'Pay public holidays' })).toBeChecked();
+
+  // Each person's form shows what the policy gives them this year.
+  await page.goto('/hr?tab=people');
+  await page.locator('.employee-card').filter({ hasText: 'Joseph Flomo' }).click();
+  await page.getByRole('dialog', { name: 'Joseph Flomo' }).getByRole('button', { name: 'Edit' }).click();
+  const form = page.getByRole('dialog', { name: 'Edit Joseph Flomo' });
+  await expect(form.getByRole('button', { name: 'Leave policy' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(form.getByText(/\d+ days in \d{4}, their \d+(st|nd|rd|th) year/)).toBeVisible();
+  await form.getByRole('button', { name: 'Their own number' }).click();
+  await expect(form.getByLabel('Days a year')).toBeVisible();
+  noErrors();
+});

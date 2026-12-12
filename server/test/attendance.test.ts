@@ -217,7 +217,7 @@ describe('Time and attendance', () => {
     const { a, staff, sia } = await people();
     expect((await staff.agent.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos' })).status).toBe(403);
     expect((await a.patch('/api/hr/settings').send({ timezone: 'Mars/Olympus' })).status).toBe(400);
-    expect((await a.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos', graceMinutes: 5 }).expect(200)).body).toEqual({ timezone: 'Africa/Lagos', grace_minutes: 5, overtime_percent: 150 });
+    expect((await a.patch('/api/hr/settings').send({ timezone: 'Africa/Lagos', graceMinutes: 5 }).expect(200)).body).toMatchObject({ timezone: 'Africa/Lagos', grace_minutes: 5, overtime_percent: 150, pay_holidays: true, paid_leave_kinds: ['annual', 'sick', 'parental'] });
     expect((await staff.agent.get('/api/hr/settings')).body.grace_minutes).toBe(5);
     expect((await a.patch('/api/hr/settings').send({ graceMinutes: 15 }).expect(200)).body.timezone).toBe('Africa/Lagos');
 
@@ -295,6 +295,97 @@ describe('Hourly pay from attendance', () => {
     expect(mine).toMatchObject({ base_cents: 28_000, hours: { regular_minutes: 22 * 60, overtime_minutes: 240 } });
     await staff.agent.post('/api/hr/clock').send({ action: 'in' }).expect(200);
     expect((await staff.agent.get('/api/hr/clock')).body.pay).toMatchObject({ hourly_rate_cents: 1000, overtime_percent: 150 });
+  });
+});
+
+describe('Leave policy by years of service', () => {
+  it('admins set tiers; people follow them by start date unless given their own number', async () => {
+    env = setup();
+    const owner = await registerOwner(env, 'Ada Owner');
+    const staff = await invite(env, owner.agent, 'member', {}, 'Nia New');
+    const a = owner.agent;
+    const year = new Date().getUTCFullYear();
+    const veteran = (await a.post('/api/hr/employees').send({ name: 'Vic Veteran', startDate: `${year - 5}-03-01` }).expect(201)).body;
+    const second = (await a.post('/api/hr/employees').send({ name: 'Sam Second', startDate: `${year - 1}-11-01`, annualLeaveDays: 30 }).expect(201)).body;
+    // Without a policy everyone has their own number.
+    expect(veteran).toMatchObject({ leave_follows_policy: false, leave_allowance: 21, service_year: 6 });
+    expect((await a.get('/api/hr/settings')).body.leave_policy).toEqual({ tiers: null, prorate_first_year: false, following: 0, custom: 2 });
+
+    expect((await staff.agent.patch('/api/hr/settings').send({ leaveTiers: [{ fromYear: 1, days: 7 }] })).status).toBe(403);
+    expect((await a.patch('/api/hr/settings').send({ leaveTiers: [{ fromYear: 2, days: 14 }] })).body.error).toContain('year 1');
+    expect((await a.patch('/api/hr/settings').send({ leaveTiers: [{ fromYear: 1, days: 7 }, { fromYear: 1, days: 9 }] })).body.error).toContain('only appear once');
+    expect((await a.patch('/api/hr/settings').send({ leaveTiers: [{ fromYear: 1, days: 7.25 }] })).status).toBe(400);
+    expect((await a.patch('/api/hr/settings').send({ applyPolicyToEveryone: true })).body.error).toContain('Set up the leave policy');
+
+    const set = (await a.patch('/api/hr/settings').send({ leaveTiers: [{ fromYear: 5, days: 21 }, { fromYear: 1, days: 7 }, { fromYear: 2, days: 14 }] }).expect(200)).body;
+    expect(set.leave_policy).toEqual({ tiers: [{ from_year: 1, days: 7 }, { from_year: 2, days: 14 }, { from_year: 5, days: 21 }], prorate_first_year: false, following: 0, custom: 2 });
+    // People already here keep their own number until they're moved onto the policy; new people follow it.
+    expect((await a.get(`/api/hr/employees/${second.id}`)).body).toMatchObject({ leave_follows_policy: false, leave_allowance: 30 });
+    const nia = (await a.post('/api/hr/employees').send({ name: 'Nia New', userId: staff.id, startDate: `${year}-01-05` }).expect(201)).body;
+    expect(nia).toMatchObject({ leave_follows_policy: true, leave_allowance: 7, service_year: 1 });
+
+    expect((await a.patch('/api/hr/settings').send({ applyPolicyToEveryone: true }).expect(200)).body.leave_policy).toMatchObject({ following: 3, custom: 0 });
+    const list = (await a.get('/api/hr/employees')).body as { name: string; leave_allowance: number }[];
+    expect(Object.fromEntries(list.map((e) => [e.name, e.leave_allowance]))).toEqual({ 'Nia New': 7, 'Sam Second': 14, 'Vic Veteran': 21 });
+
+    // The balance and leave requests use the policy's days.
+    const me = (await staff.agent.get('/api/hr/me')).body;
+    expect(me.balance).toMatchObject({ allowance: 7, follows_policy: true, service_year: 1 });
+    const monday = new Date(Date.UTC(year + 1, 0, 1));
+    while (monday.getUTCDay() !== 1) monday.setUTCDate(monday.getUTCDate() + 1);
+    const m = monday.toISOString().slice(0, 10);
+    // Next year Nia is in year 2: 14 days, so two weeks fit.
+    await staff.agent.post('/api/hr/leave').send({ kind: 'annual', startDate: m, endDate: addDays(m, 11) }).expect(201);
+    expect((await staff.agent.post('/api/hr/leave').send({ kind: 'annual', startDate: addDays(m, 14), endDate: addDays(m, 18) })).body.error).toContain('only 4 days');
+
+    // Someone can be given their own number again.
+    expect((await a.patch(`/api/hr/employees/${second.id}`).send({ leaveFollowsPolicy: false, annualLeaveDays: 30 }).expect(200)).body).toMatchObject({ leave_follows_policy: false, leave_allowance: 30 });
+
+    // Prorating the first year: starting on 1 July gives about half of year 1, to the nearest half day.
+    await a.patch('/api/hr/settings').send({ prorateFirstYear: true }).expect(200);
+    const july = (await a.post('/api/hr/employees').send({ name: 'Jul July', startDate: `${year}-07-01` }).expect(201)).body;
+    expect(july.leave_allowance).toBe(3.5);
+    expect((await a.get(`/api/hr/employees/${veteran.id}`)).body.leave_allowance).toBe(21);
+
+    // Turning the policy off puts everyone back on their own number.
+    await a.patch('/api/hr/settings').send({ leaveTiers: null }).expect(200);
+    expect((await a.get(`/api/hr/employees/${nia.id}`)).body).toMatchObject({ leave_follows_policy: false, leave_allowance: 21 });
+  });
+});
+
+describe('Hourly pay for paid leave and holidays', () => {
+  it('pays scheduled hours for paid leave and holidays on work days, as the workspace chooses', async () => {
+    env = setup();
+    const owner = await registerOwner(env, 'Ada Owner');
+    const a = owner.agent;
+    // Hal: $10.00 an hour, Monday to Friday, 09:00 to 17:00 (8 hours).
+    const hal = (await a.post('/api/hr/employees').send({ name: 'Hal Hourly', payType: 'hourly', hourlyRateCents: 1000 }).expect(201)).body;
+    const d = new Date();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() - 1);
+    while (d.getUTCDay() !== 1) d.setUTCDate(d.getUTCDate() + 1);
+    const monday = d.toISOString().slice(0, 10);
+    const period = monday.slice(0, 7);
+    // Monday worked; Wednesday a public holiday (with two hours worked anyway); Thursday and Friday on
+    // annual leave; Saturday a holiday too, but not one of Hal's days; next Monday unpaid leave.
+    await a.post('/api/hr/attendance').send({ employeeId: hal.id, date: monday, start: '09:00', end: '17:00', note: 'Sheet' }).expect(201);
+    await a.post('/api/hr/holidays').send({ date: addDays(monday, 2), name: 'Midweek Day' }).expect(201);
+    await a.post('/api/hr/holidays').send({ date: addDays(monday, 5), name: 'Saturday Day' }).expect(201);
+    await a.post('/api/hr/attendance').send({ employeeId: hal.id, date: addDays(monday, 2), start: '10:00', end: '12:00', note: 'Came in' }).expect(201);
+    await a.post('/api/hr/leave').send({ employeeId: hal.id, kind: 'annual', startDate: addDays(monday, 3), endDate: addDays(monday, 4) }).expect(201);
+    await a.post('/api/hr/leave').send({ employeeId: hal.id, kind: 'unpaid', startDate: addDays(monday, 7), endDate: addDays(monday, 7) }).expect(201);
+
+    const run = (await a.post('/api/hr/payroll').send({ period }).expect(201)).body;
+    const slip = run.payslips[0];
+    // 8h worked + 8h holiday + 16h leave at $10, and the 2h worked on the holiday at $15.
+    expect(slip).toMatchObject({ base_cents: 35_000, hours: { regular_minutes: 480, overtime_minutes: 120, leave_minutes: 960, holiday_minutes: 480 }, hours_changed: false });
+
+    // Pay only sick leave, and no holidays: the draft notices, and recalculating drops them.
+    expect((await a.patch('/api/hr/settings').send({ paidLeaveKinds: ['unpaid'] })).status).toBe(400);
+    expect((await a.patch('/api/hr/settings').send({ paidLeaveKinds: ['sick'], payHolidays: false }).expect(200)).body).toMatchObject({ paid_leave_kinds: ['sick'], pay_holidays: false });
+    expect((await a.get(`/api/hr/payroll/${run.id}`)).body.payslips[0].hours_changed).toBe(true);
+    const again = (await a.post(`/api/hr/payroll/${run.id}/hours`).expect(200)).body.payslips[0];
+    expect(again).toMatchObject({ base_cents: 11_000, hours: { leave_minutes: 0, holiday_minutes: 0 }, hours_changed: false });
   });
 });
 

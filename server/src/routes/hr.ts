@@ -7,8 +7,9 @@ import { badRequest, forbidden, newId, notFound, now, parse, parsePatch, today }
 import { disabledApps, requireApp } from './apps.js';
 import { hashPin, payableHours, payForHours, scheduleOf, weakPin } from './attendance.js';
 import { HHMM } from '../hrtime.js';
+import { LEAVE_KINDS, leaveAllowance, policyOf } from '../leavepolicy.js';
 
-export const LEAVE_KINDS = ['annual', 'sick', 'unpaid', 'parental', 'other'] as const;
+export { LEAVE_KINDS };
 const EMPLOYMENT = ['full_time', 'part_time', 'contract', 'intern'] as const;
 const DateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const Cents = z.number().int().min(0).max(1e12);
@@ -49,6 +50,8 @@ const EmployeeInput = z.object({
   payType: z.enum(['salary', 'hourly']).default('salary'),
   hourlyRateCents: Cents.default(0),
   annualLeaveDays: z.number().min(0).max(366).default(21),
+  /** Take annual leave from the workspace's leave policy (by years of service) instead of annualLeaveDays. */
+  leaveFollowsPolicy: z.boolean().optional(),
   paymentDetails: z.string().trim().max(1000).default(''),
   emergencyContact: z.string().trim().max(500).default(''),
   notes: z.string().trim().max(5000).default(''),
@@ -86,7 +89,7 @@ export function hrRouter(ctx: Ctx) {
   };
 
   /** What everyone may see about a colleague; pay and personal details only for admins. */
-  const serialize = (e: Row, full: boolean, names: Map<string, string>) => ({
+  const serialize = (e: Row, full: boolean, names: Map<string, string>, policy: ReturnType<typeof policyOf>) => ({
     id: e.id,
     name: e.name,
     user_id: e.user_id,
@@ -100,19 +103,24 @@ export function hrRouter(ctx: Ctx) {
     end_date: e.end_date,
     active: !e.end_date || e.end_date >= today(),
     annual_leave_days: Number(e.annual_leave_days),
+    ...(() => {
+      const a = leaveAllowance(e, policy, Number(today().slice(0, 4)));
+      return { leave_follows_policy: a.follows, leave_allowance: a.allowance, service_year: a.service_year };
+    })(),
     schedule_start: scheduleOf(e).start,
     schedule_end: scheduleOf(e).end,
     work_days: scheduleOf(e).days,
     ...(full ? { pay_type: e.pay_type === 'hourly' ? 'hourly' : 'salary', hourly_rate_cents: Number(e.hourly_rate_cents ?? 0), salary_cents: Number(e.salary_cents), payment_details: e.payment_details, emergency_contact: e.emergency_contact, notes: e.notes, has_kiosk_pin: !!e.kiosk_pin_hash } : {}),
   });
+  const leavePolicy = async (workspaceId: string) => policyOf(await db.get('SELECT hr_leave_tiers, hr_leave_prorate FROM workspaces WHERE id = ?', workspaceId));
   const nameMap = async (workspaceId: string) => new Map((await db.all('SELECT id, name FROM employees WHERE workspace_id = ?', workspaceId)).map((e) => [e.id, e.name as string]));
 
   /** Leave taken (approved) and booked (pending) this year, against the annual allowance. */
   const balance = async (e: Row, year = today().slice(0, 4)) => {
     const rows = await db.all("SELECT kind, status, SUM(days) AS d FROM leave_requests WHERE employee_id = ? AND status IN ('approved','pending') AND substr(start_date, 1, 4) = ? GROUP BY kind, status", e.id, year);
     const sum = (kind: string, status: string) => Number(rows.find((r) => r.kind === kind && r.status === status)?.d ?? 0);
-    const allowance = Number(e.annual_leave_days);
-    return { year: Number(year), allowance, taken: sum('annual', 'approved'), pending: sum('annual', 'pending'), remaining: allowance - sum('annual', 'approved') - sum('annual', 'pending'), sick_taken: sum('sick', 'approved') };
+    const { allowance, follows, service_year } = leaveAllowance(e, await leavePolicy(e.workspace_id), Number(year));
+    return { follows_policy: follows, service_year, year: Number(year), allowance, taken: sum('annual', 'approved'), pending: sum('annual', 'pending'), remaining: allowance - sum('annual', 'approved') - sum('annual', 'pending'), sick_taken: sum('sick', 'approved') };
   };
 
   // ----- Overview for the signed-in person -----
@@ -124,7 +132,7 @@ export function hrRouter(ctx: Ctx) {
     const names = await nameMap(auth.workspaceId);
     const reports = await reportIds(auth);
     res.json({
-      employee: me ? serialize(me, true, names) : null,
+      employee: me ? serialize(me, true, names, await leavePolicy(auth.workspaceId)) : null,
       balance: me ? await balance(me) : null,
       is_admin: isAdmin(auth),
       manages: reports.length,
@@ -143,7 +151,8 @@ export function hrRouter(ctx: Ctx) {
     await guard(auth);
     const rows = await db.all('SELECT * FROM employees WHERE workspace_id = ? ORDER BY end_date IS NOT NULL, name', auth.workspaceId);
     const names = await nameMap(auth.workspaceId);
-    res.json(rows.map((e) => serialize(e, isAdmin(auth), names)));
+    const policy = await leavePolicy(auth.workspaceId);
+    res.json(rows.map((e) => serialize(e, isAdmin(auth), names, policy)));
   });
 
   const checkLinks = async (auth: Auth, body: { userId?: string | null; managerId?: string | null }, self?: string) => {
@@ -185,6 +194,8 @@ export function hrRouter(ctx: Ctx) {
       pay_type: b.payType,
       hourly_rate_cents: b.hourlyRateCents,
       annual_leave_days: b.annualLeaveDays,
+      // New people follow the leave policy when there is one, unless they were given their own number.
+      leave_follows_policy: (b.leaveFollowsPolicy ?? !!(await leavePolicy(auth.workspaceId)).tiers) ? 1 : 0,
       payment_details: b.paymentDetails,
       emergency_contact: b.emergencyContact,
       notes: b.notes,
@@ -197,7 +208,7 @@ export function hrRouter(ctx: Ctx) {
     });
     await audit(ctx, auth.workspaceId, auth.userId, 'hr.employee_added', 'employee', id, { name: b.name });
     await changed(auth);
-    res.status(201).json(serialize((await db.get('SELECT * FROM employees WHERE id = ?', id))!, true, await nameMap(auth.workspaceId)));
+    res.status(201).json(serialize((await db.get('SELECT * FROM employees WHERE id = ?', id))!, true, await nameMap(auth.workspaceId), await leavePolicy(auth.workspaceId)));
   });
 
   r.get('/hr/employees/:id', async (req, res) => {
@@ -213,7 +224,7 @@ export function hrRouter(ctx: Ctx) {
       ? await db.all('SELECT s.*, r.period, r.status AS run_status FROM payslips s JOIN payroll_runs r ON r.id = s.run_id WHERE s.employee_id = ? AND r.status != ? ORDER BY r.period DESC LIMIT 24', e.id, isAdmin(auth) ? '' : 'draft')
       : [];
     res.json({
-      ...serialize(e, full, await nameMap(auth.workspaceId)),
+      ...serialize(e, full, await nameMap(auth.workspaceId), await leavePolicy(auth.workspaceId)),
       balance: full ? await balance(e) : null,
       leave: leave.map(serializeLeave),
       payslips: payslips.map((p) => ({ id: p.id, run_id: p.run_id, period: p.period, status: p.run_status, base_cents: Number(p.base_cents), allowances_cents: Number(p.allowances_cents), deductions_cents: Number(p.deductions_cents), net_cents: Number(p.net_cents), note: p.note, hours: slipHours(p) })),
@@ -247,6 +258,7 @@ export function hrRouter(ctx: Ctx) {
       pay_type: b.payType,
       hourly_rate_cents: b.hourlyRateCents,
       annual_leave_days: b.annualLeaveDays,
+      leave_follows_policy: b.leaveFollowsPolicy === undefined ? undefined : b.leaveFollowsPolicy ? 1 : 0,
       payment_details: b.paymentDetails,
       emergency_contact: b.emergencyContact,
       notes: b.notes,
@@ -261,7 +273,7 @@ export function hrRouter(ctx: Ctx) {
       await audit(ctx, auth.workspaceId, auth.userId, 'hr.salary_changed', 'employee', e.id, { name: e.name });
     }
     await changed(auth);
-    res.json(serialize((await db.get('SELECT * FROM employees WHERE id = ?', e.id))!, true, await nameMap(auth.workspaceId)));
+    res.json(serialize((await db.get('SELECT * FROM employees WHERE id = ?', e.id))!, true, await nameMap(auth.workspaceId), await leavePolicy(auth.workspaceId)));
   });
 
   r.delete('/hr/employees/:id', async (req, res) => {
@@ -431,7 +443,25 @@ export function hrRouter(ctx: Ctx) {
   const slipHours = (s: Row) =>
     s.hourly_rate_cents === null || s.hourly_rate_cents === undefined
       ? null
-      : { rate_cents: Number(s.hourly_rate_cents), regular_minutes: Number(s.regular_minutes ?? 0), overtime_minutes: Number(s.overtime_minutes ?? 0), overtime_percent: Number(s.overtime_percent ?? 150) };
+      : {
+          rate_cents: Number(s.hourly_rate_cents),
+          regular_minutes: Number(s.regular_minutes ?? 0),
+          overtime_minutes: Number(s.overtime_minutes ?? 0),
+          leave_minutes: Number(s.leave_minutes ?? 0),
+          holiday_minutes: Number(s.holiday_minutes ?? 0),
+          overtime_percent: Number(s.overtime_percent ?? 150),
+        };
+  /** The payslip columns for an hourly person's hours. */
+  const slipColumns = (h: Awaited<ReturnType<typeof hourlyPay>>) => ({
+    hourly_rate_cents: h.rate,
+    regular_minutes: h.hours.regular_minutes,
+    overtime_minutes: h.hours.overtime_minutes,
+    leave_minutes: h.hours.leave_minutes,
+    holiday_minutes: h.hours.holiday_minutes,
+    overtime_percent: h.pct,
+  });
+  const sameHours = (h: Awaited<ReturnType<typeof hourlyPay>>['hours'], s: Row) =>
+    h.regular_minutes === Number(s.regular_minutes) && h.overtime_minutes === Number(s.overtime_minutes) && h.leave_minutes === Number(s.leave_minutes ?? 0) && h.holiday_minutes === Number(s.holiday_minutes ?? 0);
 
   /** Hourly people's pay for a month, from their attendance. */
   const hourlyPay = async (workspaceId: string, e: Row, period: string) => {
@@ -444,7 +474,7 @@ export function hrRouter(ctx: Ctx) {
   };
 
   const serializeRun = async (run: Row) => {
-    const slips = await db.all('SELECT s.*, e.name, e.job_title, e.payment_details, e.pay_type, e.hourly_rate_cents AS current_rate, e.schedule_start, e.schedule_end, e.work_days FROM payslips s JOIN employees e ON e.id = s.employee_id WHERE s.run_id = ? ORDER BY e.name', run.id);
+    const slips = await db.all('SELECT s.*, e.name, e.job_title, e.payment_details, e.pay_type, e.hourly_rate_cents AS current_rate, e.schedule_start, e.schedule_end, e.work_days, e.start_date, e.end_date FROM payslips s JOIN employees e ON e.id = s.employee_id WHERE s.run_id = ? ORDER BY e.name', run.id);
     // For a draft, check the hours behind each hourly payslip against attendance as it is now.
     const live = new Map<string, Awaited<ReturnType<typeof hourlyPay>>>();
     if (run.status === 'draft') {
@@ -468,7 +498,7 @@ export function hrRouter(ctx: Ctx) {
         note: s.note,
         hours: slipHours(s),
         // Attendance changed since these hours were taken, or there are clock-ins with no clock-out.
-        hours_changed: live.has(s.id) ? live.get(s.id)!.hours.regular_minutes !== Number(s.regular_minutes) || live.get(s.id)!.hours.overtime_minutes !== Number(s.overtime_minutes) : false,
+        hours_changed: live.has(s.id) ? !sameHours(live.get(s.id)!.hours, s) : false,
         missed_clock_outs: live.get(s.id)?.hours.missed_clock_outs ?? 0,
       })),
     };
@@ -522,7 +552,7 @@ export function hrRouter(ctx: Ctx) {
           allowances_cents: 0,
           deductions_cents: 0,
           net_cents: base,
-          ...(h ? { hourly_rate_cents: h.rate, regular_minutes: h.hours.regular_minutes, overtime_minutes: h.hours.overtime_minutes, overtime_percent: h.pct } : {}),
+          ...(h ? slipColumns(h) : {}),
         });
       }
     });
@@ -565,7 +595,7 @@ export function hrRouter(ctx: Ctx) {
     adminOnly(auth);
     const run = await loadRun(auth, req.params.id);
     if (run.status !== 'draft') throw badRequest('Only a draft payroll can be recalculated');
-    const slips = await db.all('SELECT s.*, e.hourly_rate_cents AS current_rate, e.schedule_start, e.schedule_end, e.work_days, e.pay_type FROM payslips s JOIN employees e ON e.id = s.employee_id WHERE s.run_id = ?', run.id);
+    const slips = await db.all('SELECT s.*, e.hourly_rate_cents AS current_rate, e.schedule_start, e.schedule_end, e.work_days, e.pay_type, e.start_date, e.end_date FROM payslips s JOIN employees e ON e.id = s.employee_id WHERE s.run_id = ?', run.id);
     let changed_ = 0;
     for (const s of slips) {
       if (!slipHours(s)) continue;
@@ -574,7 +604,7 @@ export function hrRouter(ctx: Ctx) {
       const net = h.pay + Number(s.allowances_cents) - Number(s.deductions_cents);
       if (net < 0) throw badRequest('After recalculating, someone’s deductions would be more than their pay. Lower the deductions first.');
       if (h.pay !== Number(s.base_cents)) changed_++;
-      await db.update('payslips', s.id, { base_cents: h.pay, net_cents: net, hourly_rate_cents: h.rate, regular_minutes: h.hours.regular_minutes, overtime_minutes: h.hours.overtime_minutes, overtime_percent: h.pct });
+      await db.update('payslips', s.id, { base_cents: h.pay, net_cents: net, ...slipColumns(h) });
     }
     await db.update('payroll_runs', run.id, { updated_at: now() });
     await audit(ctx, auth.workspaceId, auth.userId, 'hr.payroll_hours_recalculated', 'payroll_run', run.id, { period: run.period, changed: changed_ });

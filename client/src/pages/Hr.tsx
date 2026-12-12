@@ -7,6 +7,7 @@ import { useApi, useRealtime } from '../hooks';
 import { centsToInput, formatMoney, parseMoney } from '../money';
 import { usePeople, useSession } from '../session';
 import { Attendance, ClockCard, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
+import { ordinal, policyAllowance, tierSummary, type HrSettingsData } from './leavePolicy';
 import {
   Callout,
   CheckboxField,
@@ -51,6 +52,11 @@ interface Employee {
   end_date: string | null;
   active: boolean;
   annual_leave_days: number;
+  /** Annual leave comes from the workspace's leave policy (by years of service). */
+  leave_follows_policy: boolean;
+  /** This year's annual leave, from the policy or their own number. */
+  leave_allowance: number;
+  service_year: number;
   salary_cents?: number;
   pay_type?: 'salary' | 'hourly';
   hourly_rate_cents?: number;
@@ -69,6 +75,8 @@ interface Balance {
   pending: number;
   remaining: number;
   sick_taken: number;
+  follows_policy?: boolean;
+  service_year?: number;
 }
 interface Leave {
   id: string;
@@ -98,11 +106,19 @@ interface SlipHours {
   rate_cents: number;
   regular_minutes: number;
   overtime_minutes: number;
+  leave_minutes?: number;
+  holiday_minutes?: number;
   overtime_percent: number;
 }
 const hrs = (m: number) => `${Math.floor(m / 60)}h${m % 60 ? ` ${String(m % 60).padStart(2, '0')}m` : ''}`;
-/** "38h + 4h overtime at $10.00/h". */
-const hoursLine = (h: SlipHours, currency: string) => `${hrs(h.regular_minutes)}${h.overtime_minutes ? ` + ${hrs(h.overtime_minutes)} overtime (×${h.overtime_percent / 100})` : ''} at ${formatMoney(h.rate_cents, currency)}/h`;
+/** "38h worked + 16h paid leave + 8h holiday + 4h overtime (×1.5) at $10.00/h". */
+const hoursLine = (h: SlipHours, currency: string) => {
+  const parts = [`${hrs(h.regular_minutes)}${h.leave_minutes || h.holiday_minutes ? ' worked' : ''}`];
+  if (h.leave_minutes) parts.push(`${hrs(h.leave_minutes)} paid leave`);
+  if (h.holiday_minutes) parts.push(`${hrs(h.holiday_minutes)} holiday`);
+  if (h.overtime_minutes) parts.push(`${hrs(h.overtime_minutes)} overtime (×${h.overtime_percent / 100})`);
+  return `${parts.join(' + ')} at ${formatMoney(h.rate_cents, currency)}/h`;
+};
 const payLabel = (e: Employee, currency: string) => (e.pay_type === 'hourly' ? (e.hourly_rate_cents ? `${formatMoney(e.hourly_rate_cents, currency)}/h` : '') : e.salary_cents ? `${formatMoney(e.salary_cents, currency, { compact: true })}/mo` : '');
 interface Run {
   id: string;
@@ -213,7 +229,7 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
         </Button>
       </section>
       <StatGrid>
-        <StatCard label={`Annual leave left in ${b.year}`} value={`${b.remaining} days`} hint={`of ${b.allowance}`} tone={b.remaining <= 0 ? 'warning' : 'default'} />
+        <StatCard label={`Annual leave left in ${b.year}`} value={`${b.remaining} days`} hint={`of ${b.allowance}${b.follows_policy && b.service_year ? ` · your ${ordinal(b.service_year)} year` : ''}`} tone={b.remaining <= 0 ? 'warning' : 'default'} />
         <StatCard label="Taken" value={`${b.taken} days`} hint="Annual leave approved" />
         <StatCard label="Waiting for approval" value={`${b.pending} days`} />
         <StatCard label="Sick days" value={`${b.sick_taken}`} hint={`In ${b.year}`} />
@@ -551,6 +567,7 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
     payType: employee?.pay_type ?? 'salary',
     rate: centsToInput(employee?.hourly_rate_cents, true),
     annualLeaveDays: String(employee?.annual_leave_days ?? 21),
+    leave: (employee ? (employee.leave_follows_policy ? 'policy' : 'own') : '') as '' | 'policy' | 'own',
     paymentDetails: employee?.payment_details ?? '',
     emergencyContact: employee?.emergency_contact ?? '',
     notes: employee?.notes ?? '',
@@ -564,6 +581,13 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
   const salary = f.salary ? parseMoney(f.salary) : 0;
   const rate = f.rate ? parseMoney(f.rate) : 0;
+  const { data: settings } = useApi<HrSettingsData>('/hr/settings');
+  const policy = settings?.leave_policy;
+  // A new person follows the policy when there is one; someone already here keeps what they have.
+  const leaveMode = f.leave || (policy?.tiers ? 'policy' : 'own');
+  const followsPolicy = !!policy?.tiers && leaveMode === 'policy';
+  const thisYear = new Date().getFullYear();
+  const fromPolicy = policy ? policyAllowance(policy, f.startDate || null, thisYear) : null;
   const leaveDays = Number(f.annualLeaveDays);
   const valid = f.name.trim() && salary !== null && rate !== null && Number.isFinite(leaveDays) && leaveDays >= 0 && (!f.endDate || !f.startDate || f.endDate >= f.startDate) && workDays.length > 0 && f.scheduleStart && f.scheduleEnd && f.scheduleStart !== f.scheduleEnd && pinOk;
   return (
@@ -587,6 +611,7 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           payType: f.payType,
           hourlyRateCents: rate ?? 0,
           annualLeaveDays: leaveDays,
+          ...(policy?.tiers || employee?.leave_follows_policy ? { leaveFollowsPolicy: followsPolicy } : {}),
           paymentDetails: f.paymentDetails,
           emergencyContact: f.emergencyContact,
           notes: f.notes,
@@ -657,10 +682,40 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
             <Input inputMode="decimal" value={f.salary} onChange={(e) => set('salary')(e.target.value)} placeholder="0.00" />
           </FormField>
         )}
-        <FormField label="Annual leave (days a year)">
-          <Input inputMode="decimal" value={f.annualLeaveDays} onChange={(e) => set('annualLeaveDays')(e.target.value)} />
-        </FormField>
+        {!policy?.tiers && (
+          <FormField label="Annual leave (days a year)">
+            <Input inputMode="decimal" value={f.annualLeaveDays} onChange={(e) => set('annualLeaveDays')(e.target.value)} />
+          </FormField>
+        )}
       </div>
+      {policy?.tiers && (
+        <fieldset className="flex flex-col gap-3 rounded-2xl border p-3">
+          <legend className="px-1 text-sm font-medium">Annual leave</legend>
+          <Segmented
+            aria-label="Annual leave"
+            value={leaveMode}
+            onChange={(v) => setF({ ...f, leave: v as 'policy' | 'own' })}
+            options={[
+              { value: 'policy', label: 'Leave policy' },
+              { value: 'own', label: 'Their own number' },
+            ]}
+          />
+          {followsPolicy ? (
+            <p className="text-sm text-muted-foreground" aria-live="polite">
+              {fromPolicy && (
+                <>
+                  <strong className="font-semibold text-foreground">{fromPolicy.days} days</strong> in {thisYear}, their {ordinal(fromPolicy.service_year)} year{f.startDate ? '' : ' (add a start date to count their years)'}.{' '}
+                </>
+              )}
+              {tierSummary(policy.tiers)}.
+            </p>
+          ) : (
+            <FormField label="Days a year" className="max-w-40">
+              <Input inputMode="decimal" value={f.annualLeaveDays} onChange={(e) => set('annualLeaveDays')(e.target.value)} />
+            </FormField>
+          )}
+        </fieldset>
+      )}
       <fieldset className="flex flex-col gap-3 rounded-2xl border p-3">
         <legend className="px-1 text-sm font-medium">Working hours</legend>
         <div className="grid max-w-sm grid-cols-2 gap-4">
@@ -780,6 +835,7 @@ function EmployeePanel({ id, employees, isAdmin, currency, onClose }: { id: stri
           {data.balance && (
             <Callout tone="neutral">
               {data.balance.remaining} of {data.balance.allowance} days of annual leave left in {data.balance.year} ({data.balance.taken} taken, {data.balance.pending} waiting).
+              {data.balance.follows_policy && data.balance.service_year ? ` From the leave policy: their ${ordinal(data.balance.service_year)} year.` : ''}
             </Callout>
           )}
           {data.leave.length > 0 && (
@@ -943,10 +999,10 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
               <thead>
                 <tr className="border-b text-left text-xs text-muted-foreground">
                   <th className="py-2 font-medium">Person</th>
-                  <th className="py-2 text-right font-medium">Pay</th>
-                  <th className="py-2 text-right font-medium">+ Allowances</th>
-                  <th className="py-2 text-right font-medium">− Deductions</th>
-                  <th className="py-2 text-right font-medium">Net</th>
+                  <th className="py-2 pl-3 text-right font-medium">Pay</th>
+                  <th className="py-2 pl-3 text-right font-medium">+ Allowances</th>
+                  <th className="py-2 pl-3 text-right font-medium">− Deductions</th>
+                  <th className="py-2 pl-3 text-right font-medium">Net</th>
                   <th className="py-2">
                     <span className="sr-only">Actions</span>
                   </th>
@@ -960,10 +1016,10 @@ function RunPanel({ id, currency, onClose }: { id: string; currency: string; onC
                       {p.hours && <span className="block text-xs text-muted-foreground tabular-nums">{hoursLine(p.hours, currency)}</span>}
                       <span className="block text-xs text-muted-foreground">{p.employee.payment_details || 'No payment details'}{p.note ? ` · ${p.note}` : ''}</span>
                     </td>
-                    <td className="py-2 text-right tabular-nums">{formatMoney(p.base_cents, currency)}</td>
-                    <td className="py-2 text-right tabular-nums">{formatMoney(p.allowances_cents, currency)}</td>
-                    <td className="py-2 text-right tabular-nums">{formatMoney(p.deductions_cents, currency)}</td>
-                    <td className="py-2 text-right font-semibold tabular-nums">{formatMoney(p.net_cents, currency)}</td>
+                    <td className="py-2 pl-3 text-right tabular-nums">{formatMoney(p.base_cents, currency)}</td>
+                    <td className="py-2 pl-3 text-right tabular-nums">{formatMoney(p.allowances_cents, currency)}</td>
+                    <td className="py-2 pl-3 text-right tabular-nums">{formatMoney(p.deductions_cents, currency)}</td>
+                    <td className="py-2 pl-3 text-right font-semibold tabular-nums">{formatMoney(p.net_cents, currency)}</td>
                     {data.status !== 'draft' && (
                       <td className="py-1 pl-1 text-right">
                         <Button

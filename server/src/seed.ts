@@ -371,6 +371,14 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
   const at = (d: string, minutes: number) => zonedToUtc(d, hhmm(minutes), tz);
   const add = (e: Record<string, string>, d: string, inAt: string, outAt: string | null, source = 'self', note = '') =>
     ctx.db.insert('attendance', { id: crypto.randomUUID(), workspace_id: e.workspace_id, employee_id: e.id, work_date: d, clock_in: inAt, clock_out: outAt, source, note, created_at: inAt, updated_at: outAt ?? inAt });
+  // Joseph took a day of annual leave a few days ago (paid at his scheduled hours, since he's hourly).
+  const joseph = staff.find((x) => x.name === 'Joseph Flomo')!;
+  const josephDays = joseph.work_days.split(',').map(Number);
+  let josephLeave = '';
+  for (let back = 2; back <= 7 && !josephLeave; back++) {
+    const d = addDays(today, -back);
+    if (josephDays.includes(weekday(d)) && !holidays.has(d)) josephLeave = d;
+  }
   for (const e of staff) {
     const days = e.work_days.split(',').map(Number);
     const start = toMin(e.schedule_start);
@@ -378,6 +386,7 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
     for (let back = 14; back >= 0; back--) {
       const d = addDays(today, -back);
       if (!days.includes(weekday(d)) || holidays.has(d) || (e.start_date && e.start_date > d)) continue;
+      if (e.id === joseph.id && d === josephLeave) continue;
       // Mostly on time, now and then late; a lunch break for full days.
       const lateDay = jitter(1) < 0.18;
       const inMin = start - 12 + jitter(lateDay ? 50 : 20);
@@ -402,13 +411,15 @@ for (const [md, name] of [['01-01', 'New Year’s Day'], ['02-11', 'Armed Forces
       } else await add(e, d, inAt, at(d, outMin), source);
     }
   }
-  void hrJoseph;
+  await alex.post('/hr/leave', { employeeId: hrJoseph.id, kind: 'annual', startDate: josephLeave, endDate: josephLeave, reason: 'Family wedding' });
   // Everyone gets a kiosk PIN so the shared-device kiosk works in the demo.
   for (const [name, pin] of [['Alex Parker', '4071'], ['Maya Singh', '5193'], ['Leo Ramos', '6482'], ['Jordan Wells', '7305'], ['Nina Kaur', '8264']]) {
     const e = staff.find((x) => x.name === name);
     if (e) await alex.patch(`/hr/employees/${e.id}`, { kioskPin: pin });
   }
 }
+// Annual leave grows with years of service, and everyone on staff follows the policy.
+await alex.patch('/hr/settings', { leaveTiers: [{ fromYear: 1, days: 14 }, { fromYear: 2, days: 16 }, { fromYear: 3, days: 18 }, { fromYear: 5, days: 21 }], applyPolicyToEveryone: true });
 // This month's payroll draft, made after the attendance above so Joseph's hours are paid.
 await alex.post('/hr/payroll', { period: new Date().toISOString().slice(0, 7) });
 const leaveStart = (() => {

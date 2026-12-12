@@ -7,6 +7,7 @@ import { csvCell } from '../csv.js';
 import { addDays, DAY, eachDay, HHMM, localDay, parseWorkDays, toMinutes, validTimeZone, wallClock, weekday, weekStart, zonedToUtc } from '../hrtime.js';
 import { badRequest, forbidden, hashPassword, HttpError, newId, notFound, now, parse, parsePatch, sha256, verifyPassword } from '../util.js';
 import { requireApp } from './apps.js';
+import { paidKindsOf, PAYABLE_KINDS, policyOf } from '../leavepolicy.js';
 import { rateLimit } from './auth.js';
 
 const Pin = z.string().regex(/^\d{4,8}$/, 'A PIN is 4 to 8 digits');
@@ -120,6 +121,10 @@ export function dayFacts(input: {
 export interface PayableHours {
   regular_minutes: number;
   overtime_minutes: number;
+  /** Scheduled hours on work days of approved paid leave (a kind the workspace pays for), at the normal rate. */
+  leave_minutes: number;
+  /** Scheduled hours on public holidays that fall on the person's work days, at the normal rate. */
+  holiday_minutes: number;
   /** Clock-ins from before today with no clock-out: not paid until someone fixes them. */
   missed_clock_outs: number;
 }
@@ -128,19 +133,36 @@ export interface PayableHours {
  * The hours a person is paid for between two dates. Only stretches with both a clock-in and a
  * clock-out count; overtime is time beyond their scheduled day (or any time on a day off or a
  * public holiday), the same rule as the attendance report.
+ *
+ * Paid time off is added at the person's scheduled hours for the day: each work day of approved leave
+ * of a kind the workspace pays (when they didn't also clock in that day), and each public holiday on
+ * one of their work days while they were employed, if the workspace pays holidays. Working on a
+ * holiday is paid on top, as overtime.
  */
 export async function payableHours(db: Database, workspaceId: string, e: Row, first: string, last: string): Promise<PayableHours> {
-  const ws = await db.get('SELECT hr_timezone, hr_grace_minutes FROM workspaces WHERE id = ?', workspaceId);
+  const ws = await db.get('SELECT hr_timezone, hr_grace_minutes, hr_paid_leave_kinds, hr_pay_holidays FROM workspaces WHERE id = ?', workspaceId);
   const tz = validTimeZone(String(ws?.hr_timezone ?? 'UTC')) ? String(ws!.hr_timezone) : 'UTC';
   const settings = { timezone: tz, grace: Number(ws?.hr_grace_minutes ?? 10) };
   const today = localDay(Date.now(), tz);
   const holidays = new Map((await db.all('SELECT date, name FROM holidays WHERE workspace_id = ? AND date >= ? AND date <= ?', workspaceId, first, last)).map((h) => [h.date as string, h.name as string]));
   const sessions = await db.all('SELECT * FROM attendance WHERE employee_id = ? AND work_date >= ? AND work_date <= ?', e.id, first, last);
-  const out: PayableHours = { regular_minutes: 0, overtime_minutes: 0, missed_clock_outs: 0 };
+  const paidKinds = paidKindsOf(ws);
+  const payHolidays = !!Number(ws?.hr_pay_holidays ?? 1);
+  const leave = (await db.all("SELECT kind, start_date, end_date FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?", e.id, last, first)).filter((l) => paidKinds.includes(l.kind));
+  const schedule = scheduleOf(e);
+  const dayLength = scheduledMinutes(schedule);
+  const out: PayableHours = { regular_minutes: 0, overtime_minutes: 0, leave_minutes: 0, holiday_minutes: 0, missed_clock_outs: 0 };
   for (const date of eachDay(first, last)) {
     const day = sessions.filter((x) => x.work_date === date);
     out.missed_clock_outs += day.filter((x) => !x.clock_out && date < today).length;
     const closed = day.filter((x) => x.clock_out);
+    const employed = (!e.start_date || e.start_date <= date) && (!e.end_date || e.end_date >= date);
+    const workDay = schedule.days.includes(weekday(date));
+    if (employed && workDay) {
+      if (holidays.has(date)) {
+        if (payHolidays) out.holiday_minutes += dayLength;
+      } else if (!day.length && leave.some((l) => l.start_date <= date && l.end_date >= date)) out.leave_minutes += dayLength;
+    }
     if (!closed.length) continue;
     const f = dayFacts({ date, employee: { ...e, start_date: null, end_date: null }, sessions: closed, onLeave: false, holiday: holidays.get(date) ?? null, settings });
     out.overtime_minutes += f.overtime_minutes;
@@ -149,9 +171,9 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
   return out;
 }
 
-/** Pay for hours at a rate, with overtime at `overtimePercent` of the rate (150 = time and a half). */
-export const payForHours = (h: { regular_minutes: number; overtime_minutes: number }, rateCents: number, overtimePercent: number) =>
-  Math.round((h.regular_minutes / 60) * rateCents) + Math.round((h.overtime_minutes / 60) * rateCents * (overtimePercent / 100));
+/** Pay for hours at a rate, with overtime at `overtimePercent` of the rate (150 = time and a half). Paid leave and holidays are at the normal rate. */
+export const payForHours = (h: { regular_minutes: number; overtime_minutes: number; leave_minutes?: number; holiday_minutes?: number }, rateCents: number, overtimePercent: number) =>
+  Math.round(((h.regular_minutes + (h.leave_minutes ?? 0) + (h.holiday_minutes ?? 0)) / 60) * rateCents) + Math.round((h.overtime_minutes / 60) * rateCents * (overtimePercent / 100));
 
 /**
  * Time and attendance: clocking in and out (from your own account, or at a shared kiosk with a PIN),
@@ -311,6 +333,15 @@ export function attendanceRouter(ctx: Ctx) {
 
   // ----- Your own clock -----
 
+  /** What an hourly person's week comes to so far: time worked, plus paid leave and holidays up to today. */
+  const weekPay = async (workspaceId: string, me: Row, totals: { worked_minutes: number; overtime_minutes: number }, monday: string, today: string) => {
+    const pct = await overtimePercent(workspaceId);
+    const off = await payableHours(db, workspaceId, me, monday, today);
+    const rate = Number(me.hourly_rate_cents);
+    const h = { regular_minutes: totals.worked_minutes - totals.overtime_minutes, overtime_minutes: totals.overtime_minutes, leave_minutes: off.leave_minutes, holiday_minutes: off.holiday_minutes };
+    return { hourly_rate_cents: rate, overtime_percent: pct, leave_minutes: off.leave_minutes, holiday_minutes: off.holiday_minutes, week_cents: payForHours(h, rate, pct) };
+  };
+
   r.get('/hr/clock', async (req, res) => {
     const auth = authOf(req);
     await guard(auth);
@@ -326,7 +357,7 @@ export function attendanceRouter(ctx: Ctx) {
     res.json({
       employee: { id: me.id, name: me.name, has_kiosk_pin: !!me.kiosk_pin_hash },
       // Your own pay, so hourly staff can see what this week's hours come to.
-      pay: me.pay_type === 'hourly' && Number(me.hourly_rate_cents) > 0 ? { hourly_rate_cents: Number(me.hourly_rate_cents), overtime_percent: await overtimePercent(auth.workspaceId), week_cents: payForHours({ regular_minutes: summary.totals.worked_minutes - summary.totals.overtime_minutes, overtime_minutes: summary.totals.overtime_minutes }, Number(me.hourly_rate_cents), await overtimePercent(auth.workspaceId)) } : null,
+      pay: me.pay_type === 'hourly' && Number(me.hourly_rate_cents) > 0 ? await weekPay(auth.workspaceId, me, summary.totals, monday, today) : null,
       timezone: settings.timezone,
       grace_minutes: settings.grace,
       today,
@@ -638,24 +669,78 @@ export function attendanceRouter(ctx: Ctx) {
     res.json({ ok: true });
   });
 
+  const settingsOut = async (workspaceId: string) => {
+    const s = await settingsOf(workspaceId);
+    const ws = await db.get('SELECT hr_overtime_percent, hr_leave_tiers, hr_leave_prorate, hr_paid_leave_kinds, hr_pay_holidays FROM workspaces WHERE id = ?', workspaceId);
+    const policy = policyOf(ws);
+    const counts = await db.all('SELECT leave_follows_policy AS f, COUNT(*) AS n FROM employees WHERE workspace_id = ? AND (end_date IS NULL OR end_date >= ?) GROUP BY leave_follows_policy', workspaceId, localDay(Date.now(), s.timezone));
+    return {
+      timezone: s.timezone,
+      grace_minutes: s.grace,
+      overtime_percent: Number(ws?.hr_overtime_percent ?? 150),
+      leave_policy: {
+        tiers: policy.tiers,
+        prorate_first_year: policy.prorate_first_year,
+        following: Number(counts.find((c) => Number(c.f) === 1)?.n ?? 0),
+        custom: Number(counts.find((c) => Number(c.f) !== 1)?.n ?? 0),
+      },
+      paid_leave_kinds: paidKindsOf(ws),
+      pay_holidays: !!Number(ws?.hr_pay_holidays ?? 1),
+    };
+  };
+
   r.get('/hr/settings', async (req, res) => {
     const auth = authOf(req);
     await guard(auth);
-    const s = await settingsOf(auth.workspaceId);
-    res.json({ timezone: s.timezone, grace_minutes: s.grace, overtime_percent: await overtimePercent(auth.workspaceId) });
+    res.json(await settingsOut(auth.workspaceId));
   });
 
+  const Tier = z.object({ fromYear: z.number().int().min(1).max(60), days: z.number().min(0).max(366).multipleOf(0.5, 'Use whole or half days') });
   r.patch('/hr/settings', async (req, res) => {
     const auth = authOf(req);
     await guard(auth);
     if (!isAdmin(auth)) throw forbidden('Only admins and owners can change HR settings');
-    const b = parsePatch(z.object({ timezone: z.string().max(64), graceMinutes: z.number().int().min(0).max(120), overtimePercent: z.number().int().min(100).max(300) }).partial(), req.body);
+    const b = parsePatch(
+      z.object({
+        timezone: z.string().max(64),
+        graceMinutes: z.number().int().min(0).max(120),
+        overtimePercent: z.number().int().min(100).max(300),
+        /** Leave by years of service; null turns the policy off (everyone keeps their own number). */
+        leaveTiers: z.array(Tier).min(1).max(20).nullable(),
+        prorateFirstYear: z.boolean(),
+        /** Put everyone (current staff) on the policy, replacing their own numbers. */
+        applyPolicyToEveryone: z.boolean(),
+        paidLeaveKinds: z.array(z.enum(PAYABLE_KINDS)).max(PAYABLE_KINDS.length),
+        payHolidays: z.boolean(),
+      }).partial(),
+      req.body,
+    );
     if (b.timezone !== undefined && !validTimeZone(b.timezone)) throw badRequest('That isn’t a time zone we know. Try one like Africa/Monrovia.');
-    await db.update('workspaces', auth.workspaceId, { hr_timezone: b.timezone, hr_grace_minutes: b.graceMinutes, hr_overtime_percent: b.overtimePercent });
+    let tiers: string | null | undefined;
+    if (b.leaveTiers === null) tiers = null;
+    else if (b.leaveTiers) {
+      const sorted = [...b.leaveTiers].sort((x, y) => x.fromYear - y.fromYear);
+      if (sorted[0].fromYear !== 1) throw badRequest('Start the leave policy at year 1, so new people have an allowance too');
+      if (new Set(sorted.map((t) => t.fromYear)).size !== sorted.length) throw badRequest('Each year can only appear once in the leave policy');
+      tiers = JSON.stringify(sorted.map((t) => ({ from_year: t.fromYear, days: t.days })));
+    }
+    const hasPolicy = tiers !== undefined ? tiers !== null : !!policyOf(await db.get('SELECT hr_leave_tiers FROM workspaces WHERE id = ?', auth.workspaceId)).tiers;
+    if (b.applyPolicyToEveryone && !hasPolicy) throw badRequest('Set up the leave policy before moving everyone onto it');
+    await db.update('workspaces', auth.workspaceId, {
+      hr_timezone: b.timezone,
+      hr_grace_minutes: b.graceMinutes,
+      hr_overtime_percent: b.overtimePercent,
+      hr_leave_tiers: tiers,
+      hr_leave_prorate: b.prorateFirstYear === undefined ? undefined : b.prorateFirstYear ? 1 : 0,
+      hr_paid_leave_kinds: b.paidLeaveKinds ? PAYABLE_KINDS.filter((k) => b.paidLeaveKinds!.includes(k)).join(',') : undefined,
+      hr_pay_holidays: b.payHolidays === undefined ? undefined : b.payHolidays ? 1 : 0,
+    });
+    if (b.applyPolicyToEveryone) {
+      await db.run('UPDATE employees SET leave_follows_policy = 1, updated_at = ? WHERE workspace_id = ? AND leave_follows_policy = 0', now(), auth.workspaceId);
+    }
     await audit(ctx, auth.workspaceId, auth.userId, 'hr.settings_changed', 'workspace', auth.workspaceId, b);
     await changed(auth.workspaceId);
-    const s = await settingsOf(auth.workspaceId);
-    res.json({ timezone: s.timezone, grace_minutes: s.grace, overtime_percent: await overtimePercent(auth.workspaceId) });
+    res.json(await settingsOut(auth.workspaceId));
   });
 
   return r;
