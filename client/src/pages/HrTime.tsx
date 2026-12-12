@@ -6,6 +6,7 @@ import { Icon } from '../components/Icon';
 import { useApi, useRealtime } from '../hooks';
 import { formatMoney } from '../money';
 import { useSession } from '../session';
+import { PAYABLE_KINDS, tierSummary, type HrSettingsData } from './leavePolicy';
 import {
   Callout,
   CheckboxField,
@@ -63,7 +64,7 @@ interface Schedule {
 }
 interface ClockData {
   employee: { id: string; name: string; has_kiosk_pin: boolean } | null;
-  pay?: { hourly_rate_cents: number; overtime_percent: number; week_cents: number } | null;
+  pay?: { hourly_rate_cents: number; overtime_percent: number; week_cents: number; leave_minutes?: number; holiday_minutes?: number } | null;
   timezone: string;
   grace_minutes?: number;
   today: string;
@@ -258,7 +259,7 @@ export function ClockCard() {
           </span>
           {data.pay && (
             <span title={`At ${formatMoney(data.pay.hourly_rate_cents, currency)} an hour, overtime ×${data.pay.overtime_percent / 100}, before allowances and deductions`}>
-              <strong className="tabular-nums">{formatMoney(data.pay.week_cents, currency)}</strong> <span className="text-muted-foreground">earned this week, from finished shifts</span>
+              <strong className="tabular-nums">{formatMoney(data.pay.week_cents, currency)}</strong> <span className="text-muted-foreground">earned this week{data.pay.leave_minutes || data.pay.holiday_minutes ? `, with ${[data.pay.leave_minutes ? `${duration(data.pay.leave_minutes)} paid leave` : '', data.pay.holiday_minutes ? `${duration(data.pay.holiday_minutes)} holiday` : ''].filter(Boolean).join(' and ')}` : ''}</span>
             </span>
           )}
           <Button size="sm" variant="link" className="ml-auto h-auto px-0" onClick={() => setPinOpen(true)}>
@@ -888,7 +889,7 @@ export function OrgChart({ employees, onOpen }: { employees: OrgPerson[]; onOpen
 export function HrSettings() {
   const act = useAction();
   const confirm = useConfirm();
-  const { data, reload } = useApi<{ timezone: string; grace_minutes: number; overtime_percent: number }>('/hr/settings');
+  const { data, reload } = useApi<HrSettingsData>('/hr/settings');
   const year = new Date().getFullYear();
   const [y, setY] = useState(year);
   const { data: holidays, reload: reloadHolidays } = useApi<{ id: string; date: string; name: string }[]>(`/hr/holidays?year=${y}`, [y]);
@@ -1014,7 +1015,194 @@ export function HrSettings() {
           </ul>
         )}
       </section>
+      <LeavePolicySettings data={data} reload={reload} />
+      <TimeOffPaySettings data={data} reload={reload} />
     </div>
+  );
+}
+
+type TierRow = { fromYear: string; days: string };
+const SUGGESTED_TIERS: TierRow[] = [
+  { fromYear: '1', days: '7' },
+  { fromYear: '2', days: '14' },
+  { fromYear: '5', days: '21' },
+];
+
+/** Annual leave by years of service: "Year 1: 7 days, Year 2: 14 days, Year 5 onward: 21 days". */
+function LeavePolicySettings({ data, reload }: { data: HrSettingsData; reload: () => void }) {
+  const act = useAction();
+  const confirm = useConfirm();
+  const saved = data.leave_policy;
+  const [rows, setRows] = useState<TierRow[] | null>(null);
+  const [on, setOn] = useState<boolean | null>(null);
+  const [prorate, setProrate] = useState<boolean | null>(null);
+  const [everyone, setEveryone] = useState(false);
+  const enabled = on ?? !!saved.tiers;
+  const value = rows ?? (saved.tiers ? saved.tiers.map((t) => ({ fromYear: String(t.from_year), days: String(t.days) })) : SUGGESTED_TIERS);
+  const prorateValue = prorate ?? saved.prorate_first_year;
+  const tiers = value.map((r) => ({ from_year: Number(r.fromYear), days: Number(r.days) }));
+  const rowError = (r: TierRow, i: number) => {
+    const y = Number(r.fromYear);
+    const d = Number(r.days);
+    if (!r.fromYear || !Number.isInteger(y) || y < 1 || y > 60) return 'Year 1 to 60';
+    if (value.findIndex((x) => Number(x.fromYear) === y) !== i) return 'Already listed';
+    if (r.days === '' || !Number.isFinite(d) || d < 0 || d > 366 || !Number.isInteger(d * 2)) return 'Whole or half days';
+    return null;
+  };
+  const errors = value.map(rowError);
+  const startsAtOne = tiers.some((t) => t.from_year === 1);
+  const valid = !enabled || (errors.every((e) => !e) && startsAtOne);
+  const sorted = [...tiers].sort((a, b) => a.from_year - b.from_year);
+  const dirty = enabled !== !!saved.tiers || (enabled && (JSON.stringify(sorted) !== JSON.stringify(saved.tiers) || prorateValue !== saved.prorate_first_year || everyone));
+  const setRow = (i: number, k: keyof TierRow, v: string) => setRows(value.map((r, j) => (j === i ? { ...r, [k]: v } : r)));
+  const reset = () => (setRows(null), setOn(null), setProrate(null), setEveryone(false));
+  return (
+    <section aria-labelledby="hr-leave-policy" className="flex flex-col gap-4 rounded-3xl border bg-card p-4 sm:p-5">
+      <div>
+        <h2 id="hr-leave-policy" className="font-heading text-base font-semibold">
+          Leave policy
+        </h2>
+        <p className="text-sm text-muted-foreground">How many days of annual leave people get. With a policy, each person’s days grow with their years of service, counted from their start date.</p>
+      </div>
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (!valid || !dirty) return;
+          if (!enabled && !(await confirm({ title: 'Turn off the leave policy?', description: 'Everyone goes back to their own number of days a year.', confirmLabel: 'Turn off' }))) return;
+          if (enabled && everyone && !(await confirm({ title: `Move ${saved.custom} ${saved.custom === 1 ? 'person' : 'people'} onto the policy?`, description: 'Their own number of days is replaced by the policy’s. You can give someone their own number again from their record.', confirmLabel: 'Move everyone' }))) return;
+          const body = enabled ? { leaveTiers: sorted.map((t) => ({ fromYear: t.from_year, days: t.days })), prorateFirstYear: prorateValue, ...(everyone ? { applyPolicyToEveryone: true } : {}) } : { leaveTiers: null };
+          if (await act(() => api.patch('/hr/settings', body), enabled ? 'Leave policy saved' : 'Leave policy turned off')) {
+            reset();
+            reload();
+          }
+        }}
+      >
+        <Segmented
+          aria-label="How annual leave is set"
+          value={enabled ? 'policy' : 'own'}
+          onChange={(v) => setOn(v === 'policy')}
+          options={[
+            { value: 'policy', label: 'By years of service' },
+            { value: 'own', label: 'Each person’s own number' },
+          ]}
+        />
+        {enabled ? (
+          <>
+            <div className="flex flex-col gap-2">
+              <div className="grid grid-cols-[4.5rem_5.5rem_minmax(0,1fr)] gap-x-2 text-xs font-medium text-muted-foreground" aria-hidden>
+                <span>From year</span>
+                <span>Days a year</span>
+              </div>
+              <ul className="flex flex-col gap-2">
+                {value.map((r, i) => (
+                  <li key={i} className="leave-tier grid grid-cols-[4.5rem_5.5rem_minmax(0,1fr)] items-start gap-x-2">
+                    <Input inputMode="numeric" aria-label={`Step ${i + 1}: from year`} aria-invalid={!!errors[i] || undefined} value={r.fromYear} onChange={(e) => setRow(i, 'fromYear', e.target.value.replace(/\D/g, '').slice(0, 2))} />
+                    <Input inputMode="decimal" aria-label={`Step ${i + 1}: days a year`} aria-invalid={!!errors[i] || undefined} value={r.days} onChange={(e) => setRow(i, 'days', e.target.value.replace(/[^\d.]/g, '').slice(0, 5))} />
+                    <div className="flex min-h-8 min-w-0 items-center gap-2">
+                      <Button type="button" size="icon-xs" variant="ghost" aria-label={`Remove step ${i + 1}`} disabled={value.length === 1} onClick={() => setRows(value.filter((_, j) => j !== i))}>
+                        <Icon name="trash" />
+                      </Button>
+                      {errors[i] && <span className="min-w-0 text-xs leading-tight text-destructive">{errors[i]}</span>}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              <div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={value.length >= 20}
+                  onClick={() => {
+                    const last = [...value].sort((a, b) => Number(a.fromYear) - Number(b.fromYear)).at(-1);
+                    setRows([...value, { fromYear: String(Math.min(60, Number(last?.fromYear || 0) + 1)), days: last?.days ?? '' }]);
+                  }}
+                >
+                  <Icon name="plus" data-icon="inline-start" /> Add a step
+                </Button>
+              </div>
+            </div>
+            {!startsAtOne && <Callout tone="warning">Start at year 1, so people in their first year get leave too.</Callout>}
+            {valid && (
+              <p className="rounded-xl bg-muted/40 p-3 text-sm" aria-live="polite">
+                {tierSummary(sorted)}. The last step carries on for every year after it.
+              </p>
+            )}
+            <CheckboxField label="Prorate the first year" description="Someone who starts in July gets about half of year 1’s days, to the nearest half day." checked={prorateValue} onCheckedChange={setProrate} />
+            {!!saved.tiers && (
+              <p className="text-sm text-muted-foreground">
+                {saved.following} {saved.following === 1 ? 'person follows' : 'people follow'} the policy{saved.custom ? `, ${saved.custom} ${saved.custom === 1 ? 'has their' : 'have their'} own number` : ''}.
+              </p>
+            )}
+            {saved.custom > 0 && (
+              <CheckboxField
+                label={saved.tiers ? 'Move everyone onto the policy' : `Put everyone on the policy (${saved.custom} ${saved.custom === 1 ? 'person' : 'people'})`}
+                description={saved.tiers ? 'Replaces the own numbers people have now.' : 'Otherwise people already here keep their own number, and only people you add from now on follow the policy.'}
+                checked={everyone}
+                onCheckedChange={setEveryone}
+              />
+            )}
+          </>
+        ) : (
+          <p className="text-sm text-muted-foreground">Each person has their own number of days a year, set on their record.</p>
+        )}
+        <FormActions>
+          {dirty && (
+            <Button type="button" variant="ghost" onClick={reset}>
+              Undo changes
+            </Button>
+          )}
+          <Button type="submit" disabled={!dirty || !valid}>
+            Save
+          </Button>
+        </FormActions>
+      </form>
+    </section>
+  );
+}
+
+/** Which time off hourly staff are paid for, at their scheduled hours. */
+function TimeOffPaySettings({ data, reload }: { data: HrSettingsData; reload: () => void }) {
+  const act = useAction();
+  const [kinds, setKinds] = useState<string[] | null>(null);
+  const [holidays, setHolidays] = useState<boolean | null>(null);
+  const kindsValue = kinds ?? data.paid_leave_kinds;
+  const holidaysValue = holidays ?? data.pay_holidays;
+  const dirty = [...kindsValue].sort().join() !== [...data.paid_leave_kinds].sort().join() || holidaysValue !== data.pay_holidays;
+  return (
+    <section aria-labelledby="hr-time-off-pay" className="flex flex-col gap-4 rounded-3xl border bg-card p-4 sm:p-5">
+      <div>
+        <h2 id="hr-time-off-pay" className="font-heading text-base font-semibold">
+          Paid time off for hourly staff
+        </h2>
+        <p className="text-sm text-muted-foreground">Payroll pays hourly staff their scheduled hours for these days, at their normal rate. Salaried staff are paid as usual. Unpaid leave is never paid.</p>
+      </div>
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (await act(() => api.patch('/hr/settings', { paidLeaveKinds: kindsValue, payHolidays: holidaysValue }), 'Saved. Recalculate hours on a draft payroll to use it.')) {
+            setKinds(null);
+            setHolidays(null);
+            reload();
+          }
+        }}
+      >
+        <fieldset className="flex flex-col gap-3">
+          <legend className="mb-2 text-sm font-medium">Approved leave that is paid</legend>
+          {PAYABLE_KINDS.map((k) => (
+            <CheckboxField key={k.value} label={k.label} checked={kindsValue.includes(k.value)} onCheckedChange={(v) => setKinds(v ? [...kindsValue, k.value] : kindsValue.filter((x) => x !== k.value))} />
+          ))}
+        </fieldset>
+        <CheckboxField label="Pay public holidays" description="When a holiday falls on one of their work days. Anyone who works on a holiday is paid for that time as overtime too." checked={holidaysValue} onCheckedChange={setHolidays} />
+        <FormActions>
+          <Button type="submit" disabled={!dirty}>
+            Save
+          </Button>
+        </FormActions>
+      </form>
+    </section>
   );
 }
 

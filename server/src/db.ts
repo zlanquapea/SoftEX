@@ -1363,6 +1363,15 @@ const ADDED_COLUMNS: [table: string, column: string, definition: string, backfil
   ['payslips', 'regular_minutes', 'INTEGER'],
   ['payslips', 'overtime_minutes', 'INTEGER'],
   ['payslips', 'overtime_percent', 'INTEGER'],
+  // Leave by years of service (a JSON list of {from_year, days}; null means everyone has their own number),
+  // who follows it, and paying hourly people for paid leave and public holidays at their scheduled hours.
+  ['workspaces', 'hr_leave_tiers', 'TEXT'],
+  ['workspaces', 'hr_leave_prorate', 'INTEGER NOT NULL DEFAULT 0'],
+  ['workspaces', 'hr_paid_leave_kinds', "TEXT NOT NULL DEFAULT 'annual,sick,parental'"],
+  ['workspaces', 'hr_pay_holidays', 'INTEGER NOT NULL DEFAULT 1'],
+  ['employees', 'leave_follows_policy', 'INTEGER NOT NULL DEFAULT 0'],
+  ['payslips', 'leave_minutes', 'INTEGER'],
+  ['payslips', 'holiday_minutes', 'INTEGER'],
   // A forward is a copy: what the original said, who wrote it and when, frozen at the time it was forwarded.
   ['messages', 'forward_snapshot', 'TEXT'],
   // The sender's own id for a message, so a retried send after a lost response doesn't post it twice.
