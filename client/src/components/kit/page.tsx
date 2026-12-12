@@ -1,4 +1,5 @@
-import type { ComponentProps, ReactElement, ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from 'react';
+import { formatLike, numberParts, reducedMotion } from '../../motion';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
@@ -150,6 +151,40 @@ export function IconButton({
   return tooltip ? <Hint label={label}>{button}</Hint> : button;
 }
 
+/**
+ * A figure that counts up to its value when it first shows, and glides when it changes:
+ * "$43.7K", "3", "12 days". Anything that isn't led by a number is shown as it is.
+ */
+export function CountUp({ value, duration = 700 }: { value: string | number; duration?: number }) {
+  const text = String(value);
+  const parts = useMemo(() => numberParts(text), [text]);
+  const from = useRef(0);
+  const [shown, setShown] = useState(() => (parts && !reducedMotion() ? formatLike(0, parts) : text));
+  useEffect(() => {
+    if (!parts || reducedMotion() || from.current === parts.value) {
+      if (parts) from.current = parts.value;
+      setShown(text);
+      return;
+    }
+    const start = performance.now();
+    const a = from.current;
+    let frame = 0;
+    const tick = (t: number) => {
+      const k = Math.min(1, (t - start) / duration);
+      if (k >= 1) {
+        from.current = parts.value;
+        setShown(text);
+        return;
+      }
+      setShown(formatLike(a + (parts.value - a) * (1 - (1 - k) ** 3), parts));
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [text, parts, duration]);
+  return <>{shown}</>;
+}
+
 /** A number card: the headline figure, what it counts, and an optional change or hint. */
 export function StatCard({
   label,
@@ -183,7 +218,7 @@ export function StatCard({
             tone === 'danger' && 'text-destructive',
           )}
         >
-          {value}
+          {typeof value === 'string' || typeof value === 'number' ? <CountUp value={value} /> : value}
         </CardTitle>
         {action && <CardAction>{action}</CardAction>}
       </CardHeader>

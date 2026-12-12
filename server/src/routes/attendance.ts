@@ -221,6 +221,28 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
   return out;
 }
 
+/**
+ * Days of hourly staff's overtime (since the start of last month) waiting for this person to decide:
+ * everyone's for admins, their team's for managers (never their own). Months whose payroll is already
+ * approved or paid are settled, so nothing there waits.
+ */
+export async function overtimeWaitingCount(db: Database, auth: Auth) {
+  const ws = await db.get('SELECT hr_overtime_approval FROM workspaces WHERE id = ?', auth.workspaceId);
+  if (!Number(ws?.hr_overtime_approval ?? 1)) return 0;
+  let people = await db.all("SELECT * FROM employees WHERE workspace_id = ? AND pay_type = 'hourly' AND hourly_rate_cents > 0", auth.workspaceId);
+  if (!isAdmin(auth)) {
+    const me = await db.get('SELECT id FROM employees WHERE workspace_id = ? AND user_id = ?', auth.workspaceId, auth.userId);
+    people = me ? people.filter((e) => e.manager_id === me.id && e.user_id !== auth.userId) : [];
+  }
+  if (!people.length) return 0;
+  const settled = new Set((await db.all("SELECT s.employee_id, r.period FROM payslips s JOIN payroll_runs r ON r.id = s.run_id WHERE r.workspace_id = ? AND r.status <> 'draft'", auth.workspaceId)).map((x) => `${x.employee_id}|${x.period}`));
+  const t = new Date().toISOString().slice(0, 10);
+  const first = new Date(Date.UTC(Number(t.slice(0, 4)), Number(t.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
+  let n = 0;
+  for (const e of people) n += (await payableHours(db, auth.workspaceId, e, first, t)).overtime_days.filter((d) => d.pending_minutes > 0 && !settled.has(`${e.id}|${d.date.slice(0, 7)}`)).length;
+  return n;
+}
+
 /** Pay for hours at a rate, with overtime at `overtimePercent` of the rate (150 = time and a half). Paid leave and holidays are at the normal rate. */
 export const payForHours = (h: { regular_minutes: number; overtime_minutes: number; leave_minutes?: number; holiday_minutes?: number }, rateCents: number, overtimePercent: number) =>
   Math.round(((h.regular_minutes + (h.leave_minutes ?? 0) + (h.holiday_minutes ?? 0)) / 60) * rateCents) + Math.round((h.overtime_minutes / 60) * rateCents * (overtimePercent / 100));

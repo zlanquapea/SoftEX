@@ -177,7 +177,13 @@ function Shell({ children, docked, setDocked }: { children: ReactNode; docked: b
       return;
     }
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
-    content.current?.animate?.([{ opacity: 0.35 }, { opacity: 1 }], { duration: 200, easing: 'ease-out' });
+    content.current?.animate?.(
+      [
+        { opacity: 0.2, transform: 'translateY(6px)' },
+        { opacity: 1, transform: 'none' },
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+    );
   }, [location.pathname]);
 
   useRealtime((e) => {

@@ -5,7 +5,7 @@ import type { Row } from '../db.js';
 import { audit, authOf, notify, type Ctx } from '../context.js';
 import { badRequest, forbidden, newId, notFound, now, parse, parsePatch, today } from '../util.js';
 import { disabledApps, requireApp } from './apps.js';
-import { hashPin, payableHours, payForHours, scheduleOf, weakPin } from './attendance.js';
+import { hashPin, overtimeWaitingCount, payableHours, payForHours, scheduleOf, weakPin } from './attendance.js';
 import { HHMM } from '../hrtime.js';
 import { LEAVE_KINDS, leaveAllowance, policyOf } from '../leavepolicy.js';
 
@@ -123,21 +123,6 @@ export function hrRouter(ctx: Ctx) {
     return { follows_policy: follows, service_year, year: Number(year), allowance, taken: sum('annual', 'approved'), pending: sum('annual', 'pending'), remaining: allowance - sum('annual', 'approved') - sum('annual', 'pending'), sick_taken: sum('sick', 'approved') };
   };
 
-  /** Days of hourly staff's overtime (since the start of last month) waiting for this person to decide. */
-  const overtimeWaiting = async (auth: Auth, reports: string[]) => {
-    if (!isAdmin(auth) && !reports.length) return 0;
-    const ws = await db.get('SELECT hr_overtime_approval FROM workspaces WHERE id = ?', auth.workspaceId);
-    if (!Number(ws?.hr_overtime_approval ?? 1)) return 0;
-    const team = new Set(reports);
-    const people = (await db.all("SELECT * FROM employees WHERE workspace_id = ? AND pay_type = 'hourly' AND hourly_rate_cents > 0", auth.workspaceId)).filter((e) => isAdmin(auth) || (team.has(e.id) && e.user_id !== auth.userId));
-    const t = today();
-    const first = new Date(Date.UTC(Number(t.slice(0, 4)), Number(t.slice(5, 7)) - 2, 1)).toISOString().slice(0, 10);
-    const settled = new Set((await db.all("SELECT s.employee_id, r.period FROM payslips s JOIN payroll_runs r ON r.id = s.run_id WHERE r.workspace_id = ? AND r.status <> 'draft'", auth.workspaceId)).map((x) => `${x.employee_id}|${x.period}`));
-    let n = 0;
-    for (const e of people) n += (await payableHours(db, auth.workspaceId, e, first, t)).overtime_days.filter((d) => d.pending_minutes > 0 && !settled.has(`${e.id}|${d.date.slice(0, 7)}`)).length;
-    return n;
-  };
-
   // ----- Overview for the signed-in person -----
 
   r.get('/hr/me', async (req, res) => {
@@ -151,7 +136,7 @@ export function hrRouter(ctx: Ctx) {
       balance: me ? await balance(me) : null,
       is_admin: isAdmin(auth),
       manages: reports.length,
-      overtime_waiting: await overtimeWaiting(auth, reports),
+      overtime_waiting: await overtimeWaitingCount(db, auth),
       pending_for_me: isAdmin(auth)
         ? Number((await db.get("SELECT COUNT(*) AS n FROM leave_requests WHERE workspace_id = ? AND status = 'pending'", auth.workspaceId))!.n)
         : reports.length

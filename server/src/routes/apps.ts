@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { isAdmin, isGuest, requireRole, type Auth } from '../access.js';
 import { audit, authOf, type Ctx } from '../context.js';
 import { badRequest, forbidden, parse, parseJson, today } from '../util.js';
+import { overtimeWaitingCount } from './attendance.js';
 
 /**
  * Küü's apps: the launcher everyone lands on, pinned apps per person, and which apps a workspace uses.
@@ -100,6 +101,8 @@ export function appsRouter(ctx: Ctx) {
             auth.workspaceId,
             auth.userId,
           ),
+      // Days of hourly staff's overtime waiting for you to approve or turn down.
+      overtime_to_decide: await overtimeWaitingCount(ctx.db, auth),
       low_stock: await n('SELECT COUNT(*) AS n FROM products WHERE workspace_id = ? AND archived_at IS NULL AND reorder_level > 0 AND quantity <= reorder_level', auth.workspaceId),
       // When you clocked in (if you're at work right now), for the HR tile.
       clocked_in_since:

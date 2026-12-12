@@ -426,6 +426,7 @@ describe('Overtime approval for hourly staff', () => {
     expect((await hourly.agent.get('/api/hr/overtime')).status).toBe(403);
     expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: lou.id, date: mon }] })).body.error).toContain('your own overtime');
     expect((await lead.agent.get('/api/hr/me')).body.overtime_waiting).toBe(3);
+    expect((await lead.agent.get('/api/apps/status')).body.overtime_to_decide).toBe(3);
 
     // Nothing decided: the draft pays regular hours only, and can't be approved.
     const run = (await a.post('/api/hr/payroll').send({ period }).expect(201)).body;
@@ -468,6 +469,7 @@ describe('Overtime approval for hourly staff', () => {
     await a.patch('/api/hr/settings').send({ overtimeApproval: false }).expect(200);
     expect((await lead.agent.post('/api/hr/overtime/decisions').send({ decision: 'approve', items: [{ employeeId: hal.id, date: mon }] })).body.error).toContain('turned off');
     expect((await lead.agent.get('/api/hr/me')).body.overtime_waiting).toBe(0);
+    expect((await lead.agent.get('/api/apps/status')).body.overtime_to_decide).toBe(0);
   });
 });
 
