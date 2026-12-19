@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { offscreen, signIn, trackErrors } from './helpers';
+import { offscreen, signIn, trackErrors, PASSWORD } from './helpers';
 
 test('Clocking in and out from HR, with the HR tile showing it', async ({ page }) => {
   const noErrors = trackErrors(page);
@@ -159,4 +159,69 @@ test('Leave policy by years of service, and paid time off for hourly staff', asy
   await form.getByRole('button', { name: 'Their own number' }).click();
   await expect(form.getByLabel('Days a year')).toBeVisible();
   noErrors();
+});
+
+test('HR overview links managers to team reviews and fits a phone', async ({ page }) => {
+  await signIn(page, 'alex@acme.test');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/hr');
+  const team = page.getByRole('region', { name: 'Team today' });
+  await expect(team.getByText('In now')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Leave balance' })).toBeVisible();
+  expect(await offscreen(page)).toEqual([]);
+  await team.getByRole('link', { name: /Overtime/ }).click();
+  await expect(page).toHaveURL(/tab=attendance&view=overtime/);
+  await page.goBack();
+  await team.getByRole('link', { name: /Leave requests/ }).click();
+  await expect(page).toHaveURL(/tab=team/);
+});
+
+test('HR tools on mobile show installment rounding and open a field note', async ({ page }) => {
+  await signIn(page, 'jordan@acme.test');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/hr?tab=tools');
+  await expect(page.getByText('Face Verification', { exact: true })).toBeVisible();
+  expect(await offscreen(page)).toEqual([]);
+  await page.getByRole('button', { name: /Credit System/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel(/Amount/).fill('100');
+  await expect(dialog.locator('output strong')).toHaveText([/33.34/, /33.33/, /33.33/]);
+  await page.keyboard.press('Escape');
+  await page.getByRole('link', { name: /Field & Remote Staff/ }).click();
+  await expect(page.getByLabel('Note for your manager')).toBeVisible();
+});
+
+test('People opens linked employees and prefills new employment records', async ({ page }) => {
+  await signIn(page, 'alex@acme.test');
+  await page.goto('/directory');
+  await page
+    .getByRole('link', { name: /Jordan Wells/ })
+    .first()
+    .click();
+  await page.getByRole('link', { name: 'HR employee record' }).click();
+  const existing = page.getByRole('dialog', { name: 'Jordan Wells' });
+  await expect(existing.getByText('Product Designer', { exact: true })).toBeVisible();
+  await existing.getByRole('link', { name: 'View in People' }).click();
+  await expect(page).toHaveURL(/people\//);
+  const email = 'newhire' + Date.now() + '@acme.test';
+  const invite = await page.request.post('/api/admin/invitations', { data: { email, role: 'member' } });
+  expect(invite.ok()).toBeTruthy();
+  const token = (await invite.json()).token;
+  const hire = await page
+    .context()
+    .browser()!
+    .newContext({ baseURL: new URL(page.url()).origin });
+  try {
+    const accepted = await hire.request.post(`/api/invitations/${token}/accept`, { data: { name: 'New Hire', password: PASSWORD, acceptTerms: true } });
+    expect(accepted.ok()).toBeTruthy();
+    expect((await hire.request.patch('/api/me', { data: { title: 'Designer' } })).ok()).toBeTruthy();
+    await page.goto('/people/' + (await accepted.json()).user.id);
+  } finally {
+    await hire.close();
+  }
+  await page.getByRole('link', { name: 'HR employee record' }).click();
+  const form = page.getByRole('dialog', { name: 'Add employee' });
+  await expect(form.getByLabel('Name', { exact: true })).toHaveValue('New Hire');
+  await expect(form.getByLabel('Email', { exact: true })).toHaveValue(email);
+  await expect(form.getByLabel('Job title', { exact: true })).toHaveValue('Designer');
 });

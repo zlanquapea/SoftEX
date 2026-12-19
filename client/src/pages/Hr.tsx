@@ -1,3 +1,6 @@
+import { HrReviews } from './HrReviews';
+import { HrRequests } from './HrRequests';
+import { HrTools } from './HrTools';
 import { useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
@@ -6,7 +9,7 @@ import { Icon } from '../components/Icon';
 import { useApi, useRealtime } from '../hooks';
 import { centsToInput, formatMoney, parseMoney } from '../money';
 import { usePeople, useSession } from '../session';
-import { Attendance, ClockCard, duration, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
+import { Attendance, TeamToday, ClockCard, duration, HrSettings, OrgChart, printPayslip, scheduleLabel } from './HrTime';
 import { ordinal, policyAllowance, tierSummary, type HrSettingsData } from './leavePolicy';
 import {
   Callout,
@@ -17,6 +20,7 @@ import {
   FormActions,
   FormField,
   LoadingRows,
+  notify,
   Modal,
   Page,
   PageHeader,
@@ -24,8 +28,6 @@ import {
   Segmented,
   Select,
   SidePanel,
-  StatCard,
-  StatGrid,
   TabBar,
   TimePicker,
   useAction,
@@ -88,6 +90,7 @@ interface Leave {
   days: number;
   reason: string;
   status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  awaiting_admin?: boolean;
   decision_note: string;
 }
 interface Payslip {
@@ -163,7 +166,7 @@ const d = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString(undefi
 const range = (a: string, b: string) => (a === b ? d(a) : `${new Date(`${a}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} – ${d(b)}`);
 const monthLabel = (period: string) => new Date(`${period}-01T00:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
 
-type Tab = 'me' | 'attendance' | 'team' | 'away' | 'people' | 'payroll' | 'settings';
+type Tab = 'reviews' | 'requests' | 'tools' | 'me' | 'attendance' | 'team' | 'away' | 'people' | 'payroll' | 'settings';
 
 /** HR: your leave and payslips, your team's leave, who's away, the people who work here, and payroll. */
 export function Hr() {
@@ -174,11 +177,14 @@ export function Hr() {
   const currency = session!.workspace.currency ?? 'USD';
   if (error) return <ErrorState error={error} retry={reload} />;
   const tabs: { id: Tab; label: string; count?: number }[] = [
-    { id: 'me', label: 'Me' },
+    { id: 'me', label: 'Overview' },
+    { id: 'tools', label: 'HR tools' },
+    { id: 'requests', label: 'Requests' },
     ...(me && (me.is_admin || me.manages || me.employee) ? [{ id: 'attendance' as Tab, label: 'Attendance', count: me.overtime_waiting || undefined }] : []),
     ...(me && (me.is_admin || me.manages) ? [{ id: 'team' as Tab, label: 'Team leave', count: me.pending_for_me || undefined }] : []),
+    { id: 'reviews', label: 'Reviews' },
     { id: 'away', label: 'Who’s away' },
-    { id: 'people', label: 'People' },
+    { id: 'people', label: 'Employees' },
     ...(me?.is_admin ? [{ id: 'payroll' as Tab, label: 'Payroll' }, { id: 'settings' as Tab, label: 'Settings' }] : []),
   ];
   // A leave notification links to ?tab=leave: the team's requests for managers, your own for everyone else.
@@ -186,9 +192,12 @@ export function Hr() {
   const tab: Tab = tabs.some((t) => t.id === asked) ? (asked as Tab) : asked === 'leave' && me && (me.is_admin || me.manages) ? 'team' : 'me';
   return (
     <Page width="full" className="max-w-6xl">
-      <PageHeader title="HR" description="Clocking in and out, leave, payslips and the people who work here. Pay and personal details are only shown to admins and to the person themselves." />
+      <PageHeader title="HR" description="Attendance, time off and pay" />
       <TabBar aria-label="HR" value={tab} onChange={(t) => setParams(t === 'me' ? {} : { tab: t })} tabs={tabs} />
       {!me && <LoadingRows rows={4} />}
+      {me && tab === 'reviews' && <HrReviews admin={me.is_admin} />}
+      {me && tab === 'requests' && <HrRequests admin={me.is_admin} currency={currency} />}
+      {me && tab === 'tools' && <HrTools admin={me.is_admin} manager={me.manages > 0 || me.is_admin} employee={!!me.employee} currency={currency} />}
       {me && tab === 'me' && <MyHr me={me} currency={currency} />}
       {me && tab === 'attendance' && <Attendance isAdmin={me.is_admin} manages={me.manages} myEmployeeId={me.employee?.id ?? null} overtimeWaiting={me.overtime_waiting ?? 0} />}
       {me && tab === 'settings' && <HrSettings />}
@@ -203,25 +212,31 @@ export function Hr() {
 // ---------- Me ----------
 
 function MyHr({ me, currency }: { me: MeData; currency: string }) {
+  const [params] = useSearchParams();
   const act = useAction();
   const confirm = useConfirm();
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState(params.get('action') === 'leave');
   const { data: leave, reload } = useApi<Leave[]>('/hr/leave?scope=mine');
   const { me: session } = useSession();
   const { data: detail } = useApi<{ payslips: { id: string; period: string; net_cents: number; allowances_cents: number; deductions_cents: number; base_cents: number; status: string; note: string; hours: SlipHours | null }[] }>(me.employee ? `/hr/employees/${me.employee.id}` : null);
   useRealtime((e) => e.type === 'hr.updated' && reload());
+  const team = (me.is_admin || me.manages > 0) && (
+    <TeamToday leave={me.pending_for_me} overtime={me.overtime_waiting ?? 0} />
+  );
   if (!me.employee) {
     return (
-      <EmptyState icon="users" title="You’re not set up in HR yet">
-        An admin can add you under People, linked to your account. Then you can ask for leave and see your payslips here.
-      </EmptyState>
+      <>
+        {team}
+        <EmptyState icon="users" title="You’re not set up in HR yet">
+          An admin can add you under Employees by selecting your directory account. Then you can ask for leave and see your payslips here.
+        </EmptyState>
+      </>
     );
   }
   const e = me.employee;
   const b = me.balance!;
   return (
     <div className="flex flex-col gap-5">
-      <ClockCard />
       <section aria-label="About you" className="flex flex-wrap items-center gap-4 rounded-3xl border bg-card p-4">
         <Avatar user={{ name: e.name, color: 'mint' }} size="lg" />
         <div className="flex min-w-0 flex-1 flex-col">
@@ -233,12 +248,31 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
           <Icon name="calendar" data-icon="inline-start" /> Ask for leave
         </Button>
       </section>
-      <StatGrid>
-        <StatCard label={`Annual leave left in ${b.year}`} value={`${b.remaining} days`} hint={`of ${b.allowance}${b.follows_policy && b.service_year ? ` · your ${ordinal(b.service_year)} year` : ''}`} tone={b.remaining <= 0 ? 'warning' : 'default'} />
-        <StatCard label="Taken" value={`${b.taken} days`} hint="Annual leave approved" />
-        <StatCard label="Waiting for approval" value={`${b.pending} days`} />
-        <StatCard label="Sick days" value={`${b.sick_taken}`} hint={`In ${b.year}`} />
-      </StatGrid>
+      <div className={cn('grid gap-4', team && 'xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]')}>
+        <ClockCard field={params.get('action') === 'field'} />
+        {team}
+      </div>
+      <section aria-label="Leave balance" className="grid gap-5 rounded-3xl border bg-card p-5 md:grid-cols-2 md:items-center">
+        <div>
+          <h2 className="text-sm font-medium">Annual leave left in {b.year}</h2>
+          <div className="my-2 flex flex-wrap items-baseline gap-2">
+            <strong className="font-heading text-3xl tabular-nums">{b.remaining} days</strong>
+            <span className="text-sm text-muted-foreground">of {b.allowance}{b.follows_policy && b.service_year ? ` · your ${ordinal(b.service_year)} year` : ''}</span>
+          </div>
+          <div aria-hidden className="flex h-2 overflow-hidden rounded-full bg-muted">
+            <div className="bg-teal-500" style={{ width: `${100 * Math.max(0, b.remaining) / Math.max(1, b.allowance)}%` }} />
+            <div className="bg-amber-400" style={{ width: `${100 * b.pending / Math.max(1, b.allowance)}%` }} />
+          </div>
+        </div>
+        <dl className="grid grid-cols-3 divide-x">
+          {([['Taken', b.taken], ['Pending', b.pending], ['Sick days', b.sick_taken]] as const).map(([label, days]) => (
+            <div key={label} className="text-center">
+              <dt className="text-xs text-muted-foreground">{label}</dt>
+              <dd className="mt-1 text-2xl font-semibold tabular-nums">{days}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
       <section aria-labelledby="my-leave" className="flex flex-col gap-2">
         <h2 id="my-leave" className="font-heading text-base font-semibold">
           Your leave
@@ -271,12 +305,13 @@ function MyHr({ me, currency }: { me: MeData; currency: string }) {
           </ul>
         )}
       </section>
-      {!!detail?.payslips.length && (
-        <section aria-labelledby="my-pay" className="flex flex-col gap-2">
+      {detail && (!!detail.payslips.length || params.get("action") === "pay") && (
+        <section aria-labelledby="my-pay" className={cn("flex flex-col gap-2", params.get("action") === "pay" && "order-first")}>
           <h2 id="my-pay" className="font-heading text-base font-semibold">
             Payslips
           </h2>
           <ul className="flex flex-col divide-y rounded-2xl border bg-card">
+            {!detail.payslips.length && <li className="p-3 text-sm">No payslips yet.</li>}
             {detail.payslips.map((p) => (
               <li key={p.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
                 <span className="min-w-0 flex-1 font-medium">{monthLabel(p.period)}</span>
@@ -362,7 +397,9 @@ function TeamLeave({ isAdmin }: { isAdmin: boolean }) {
   const [note, setNote] = useState('');
   useRealtime((e) => e.type === 'hr.updated' && (reload(), reloadApproved()));
   const decide = async (l: Leave, decision: 'approved' | 'rejected', n = '') => {
-    if (await act(() => api.post(`/hr/leave/${l.id}/decision`, { decision, note: n }), decision === 'approved' ? `Approved ${l.employee_name}’s leave` : 'Turned down')) {
+    const result = await act(() => api.post<Leave>(`/hr/leave/${l.id}/decision`, { decision, note: n }));
+    if (result) {
+      notify(result.awaiting_admin ? 'Sent for final admin approval' : decision === 'approved' ? `Approved ${l.employee_name}’s leave` : 'Turned down','success');
       reload();
       reloadApproved();
     }
@@ -390,10 +427,10 @@ function TeamLeave({ isAdmin }: { isAdmin: boolean }) {
                   <span className="block text-sm font-medium">{l.employee_name}</span>
                   <span className="text-xs text-muted-foreground">
                     {kindLabel(l.kind)} · {l.days} day{l.days === 1 ? '' : 's'} · {range(l.start_date, l.end_date)}
-                    {l.reason && ` · “${l.reason}”`}
+                    {l.awaiting_admin && ' · Awaiting final admin approval'}{l.reason && ` · “${l.reason}”`}
                   </span>
                 </span>
-                <Button size="sm" onClick={() => decide(l, 'approved')}>
+                <Button size="sm" disabled={l.awaiting_admin && !isAdmin} onClick={() => decide(l, 'approved')}>
                   Approve
                 </Button>
                 <Button size="sm" variant="outline" onClick={() => (setDeclining(l), setNote(''))}>
@@ -484,11 +521,21 @@ function WhosAway() {
 
 function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
   const { data, error, reload } = useApi<Employee[]>('/hr/employees');
+  const [params, setParams] = useSearchParams();
+  const directory = usePeople();
+  const account = isAdmin && directory.find(p => p.id === params.get('account') && p.role !== 'guest');
+  const existing = account && data?.find(e => e.user_id === account.id);
   const [adding, setAdding] = useState(false);
+  const close = () => {
+    setAdding(false);
+    setOpen(null);
+    if (params.has('account')) setParams({ tab:'people' }, { replace:true });
+  };
   const [open, setOpen] = useState<Employee | null>(null);
   const [view, setView] = useState<'cards' | 'chart'>('cards');
   useRealtime((e) => e.type === 'hr.updated' && reload());
   if (error) return <ErrorState error={error} retry={reload} />;
+  const selected = existing || open;
   const active = (data ?? []).filter((e) => e.active);
   const left = (data ?? []).filter((e) => !e.active);
   const payroll = active.reduce((n, e) => n + (e.pay_type === 'hourly' ? 0 : (e.salary_cents ?? 0)), 0);
@@ -511,11 +558,14 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
           {isAdmin && hourlyCount > 0 && ` · ${hourlyCount} paid by the hour`}
         </p>
         {isAdmin && (
-          <Button onClick={() => setAdding(true)}>
-            <Icon name="plus" data-icon="inline-start" /> Add person
+          <Button disabled={!data} onClick={() => setAdding(true)}>
+            <Icon name="plus" data-icon="inline-start" /> Add employee
           </Button>
         )}
       </div>
+      <p className="text-sm text-muted-foreground">
+        <Link to="/directory" className="font-medium underline">People</Link> lists workspace accounts. Use Employees for employment, hours and pay, including staff without an account.
+      </p>
       {!data && <LoadingRows rows={4} />}
       {data && !data.length && (
         <EmptyState icon="users" title="Nobody added yet">
@@ -545,24 +595,27 @@ function People({ isAdmin, currency }: { isAdmin: boolean; currency: string }) {
             </section>
           ),
       )}
-      <Modal open={adding} onClose={() => setAdding(false)} title="Add a person" wide>
-        <EmployeeForm employees={data ?? []} currency={currency} onDone={(ok) => (setAdding(false), ok && reload())} />
+      <Modal open={!!data && (adding || (!!account && !existing))} onClose={close} title="Add employee" wide>
+        <EmployeeForm key={account ? account.id : 'manual'} initialAccount={account ? account.id : undefined} employees={data ?? []} currency={currency}
+          onExisting={e => {close(); setOpen(e);}} onDone={(ok) => {close(); if (ok) reload();}} />
       </Modal>
-      {open && <EmployeePanel id={open.id} employees={data ?? []} isAdmin={isAdmin} currency={currency} onClose={() => setOpen(null)} />}
+      {selected && <EmployeePanel id={selected.id} employees={data ?? []} isAdmin={isAdmin} currency={currency} onClose={close} />}
     </div>
   );
 }
 
-function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Employee; employees: Employee[]; currency: string; onDone: (ok: boolean) => void }) {
+function EmployeeForm({ employee, employees, currency, onDone, initialAccount, onExisting }: { initialAccount?: string; onExisting?: (e: Employee) => void; employee?: Employee; employees: Employee[]; currency: string; onDone: (ok: boolean) => void }) {
   const act = useAction();
   const people = usePeople();
+  const confirmLink = useConfirm();
+  const initial = people.find(p => p.id === initialAccount);
   const linked = new Set(employees.filter((e) => e.id !== employee?.id && e.user_id).map((e) => e.user_id));
   const [f, setF] = useState({
-    name: employee?.name ?? '',
-    userId: employee?.user_id ?? '',
-    email: employee?.email ?? '',
+    name: employee?.name ?? initial?.name ?? '',
+    userId: employee?.user_id ?? initial?.id ?? '',
+    email: employee?.email ?? initial?.email ?? '',
     phone: employee?.phone ?? '',
-    jobTitle: employee?.job_title ?? '',
+    jobTitle: employee?.job_title ?? initial?.title ?? '',
     department: employee?.department ?? '',
     managerId: employee?.manager?.id ?? '',
     employmentType: employee?.employment_type ?? 'full_time',
@@ -582,6 +635,11 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
   });
   const [workDays, setWorkDays] = useState<number[]>(employee?.work_days ?? [1, 2, 3, 4, 5]);
   const [removePin, setRemovePin] = useState(false);
+  const profile = people.find(p => p.id === f.userId);
+  const normalized = (value: string) => value.trim().toLowerCase();
+  const matches = employee ? [] : employees.filter(e =>
+    (f.email.trim() && normalized(f.email) === normalized(e.email)) ||
+    (f.name.trim() && normalized(f.name) === normalized(e.name)));
   const pinOk = !f.kioskPin || /^\d{4,8}$/.test(f.kioskPin);
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
   const salary = f.salary ? parseMoney(f.salary) : 0;
@@ -601,6 +659,26 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
       onSubmit={async (e) => {
         e.preventDefault();
         if (!valid) return;
+        if (
+          profile &&
+          employee &&
+          employee.user_id !== profile.id &&
+          !(await confirmLink({
+            title: 'Link this account to ' + employee.name + '?',
+            description: [profile.name, profile.email].filter(Boolean).join(' · ') + ' will have access to this employee’s payslips and leave history.',
+            confirmLabel: 'Link account',
+          }))
+        )
+          return;
+        if (
+          matches.length &&
+          !(await confirmLink({
+            title: 'Create a separate employee?',
+            description: 'A record already matches this name or email. Only continue if this is a different person.',
+            confirmLabel: 'Create separate record',
+          }))
+        )
+          return;
         const body = {
           name: f.name,
           userId: f.userId || null,
@@ -625,23 +703,63 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           workDays,
           ...(removePin ? { kioskPin: null } : f.kioskPin ? { kioskPin: f.kioskPin } : {}),
         };
-        onDone(!!(await act(() => (employee ? api.patch(`/hr/employees/${employee.id}`, body) : api.post('/hr/employees', body)), employee ? 'Saved' : `${f.name} added`)));
+        onDone(
+          !!(await act(
+            () => (employee ? api.patch(`/hr/employees/${employee.id}`, body) : api.post('/hr/employees', body)),
+            employee ? 'Saved' : `${f.name} added`,
+          )),
+        );
       }}
     >
       <div className="grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-4">
+        <div className="col-span-full grid gap-2">
+          <FormField label="People directory" hint="Select a workspace account to reuse its details. Leave blank for staff without an account.">
+            <Select
+              value={f.userId}
+              onValueChange={(v) => {
+                const p = people.find((x) => x.id === v);
+                const copy = (value: string, previous = '', next = '') => (!value || (!employee && value === previous) ? next : value);
+                setF({
+                  ...f,
+                  userId: v,
+                  name: copy(f.name, profile?.name, p?.name),
+                  email: copy(f.email, profile?.email, p?.email),
+                  jobTitle: copy(f.jobTitle, profile?.title, p?.title),
+                });
+              }}
+              placeholder="No account"
+              options={people
+                .filter((p) => p.role !== 'guest' && !linked.has(p.id))
+                .map((p) => ({ value: p.id, label: [p.name, p.email].filter(Boolean).join(' · ') }))}
+            />
+          </FormField>
+          {profile && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              This account can access personal payslips and leave. HR edits stay in HR.
+              {(profile.name !== f.name || profile.email !== f.email || (profile.title && profile.title !== f.jobTitle)) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setF({ ...f, name: profile.name, email: profile.email || f.email, jobTitle: profile.title || f.jobTitle })}
+                >
+                  Use directory details
+                </Button>
+              )}
+            </div>
+          )}
+          {matches.map((e) => (
+            <Callout key={e.id} tone="warning" title="Possible duplicate">
+              {e.name} · {e.department || e.job_title || e.email || 'Employee'}
+              {!e.active && ' · Former employee'}
+              <Button type="button" variant="outline" size="sm" className="ml-2" onClick={() => onExisting?.(e)}>
+                Open existing record
+              </Button>
+            </Callout>
+          ))}
+        </div>
         <FormField label="Name">
-          <Input autoFocus required maxLength={200} value={f.name} onChange={(e) => set('name')(e.target.value)} />
-        </FormField>
-        <FormField label="Küü account" hint="So they can ask for leave and see payslips">
-          <Select
-            value={f.userId}
-            onValueChange={(v) => {
-              const p = people.find((x) => x.id === v);
-              setF({ ...f, userId: v, name: f.name || p?.name || '', email: f.email || '' });
-            }}
-            placeholder="No account"
-            options={people.filter((p) => p.role !== 'guest' && !linked.has(p.id)).map((p) => ({ value: p.id, label: p.name }))}
-          />
+          <Input required maxLength={200} value={f.name} onChange={(e) => set('name')(e.target.value)} />
         </FormField>
         <FormField label="Job title">
           <Input maxLength={120} value={f.jobTitle} onChange={(e) => set('jobTitle')(e.target.value)} />
@@ -650,10 +768,19 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           <Input maxLength={120} value={f.department} onChange={(e) => set('department')(e.target.value)} />
         </FormField>
         <FormField label="Manager">
-          <Select value={f.managerId} onValueChange={set('managerId')} placeholder="None" options={employees.filter((e) => e.id !== employee?.id && e.active).map((e) => ({ value: e.id, label: e.name }))} />
+          <Select
+            value={f.managerId}
+            onValueChange={set('managerId')}
+            placeholder="None"
+            options={employees.filter((e) => e.id !== employee?.id && e.active).map((e) => ({ value: e.id, label: e.name }))}
+          />
         </FormField>
         <FormField label="Type">
-          <Select value={f.employmentType} onValueChange={(v) => setF({ ...f, employmentType: v as Employee['employment_type'] })} options={Object.entries(TYPE_LABEL).map(([value, label]) => ({ value, label }))} />
+          <Select
+            value={f.employmentType}
+            onValueChange={(v) => setF({ ...f, employmentType: v as Employee['employment_type'] })}
+            options={Object.entries(TYPE_LABEL).map(([value, label]) => ({ value, label }))}
+          />
         </FormField>
         <FormField label="Email">
           <Input type="email" maxLength={320} value={f.email} onChange={(e) => set('email')(e.target.value)} />
@@ -679,7 +806,11 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           />
         </FormField>
         {f.payType === 'hourly' ? (
-          <FormField label={`Hourly rate (${currency})`} hint="Payroll pays the hours they clock, with overtime at the rate set in HR settings" error={rate === null ? 'Enter an amount' : undefined}>
+          <FormField
+            label={`Hourly rate (${currency})`}
+            hint="Payroll pays the hours they clock, with overtime at the rate set in HR settings"
+            error={rate === null ? 'Enter an amount' : undefined}
+          >
             <Input inputMode="decimal" value={f.rate} onChange={(e) => set('rate')(e.target.value)} placeholder="0.00" />
           </FormField>
         ) : (
@@ -709,7 +840,8 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
             <p className="text-sm text-muted-foreground" aria-live="polite">
               {fromPolicy && (
                 <>
-                  <strong className="font-semibold text-foreground">{fromPolicy.days} days</strong> in {thisYear}, their {ordinal(fromPolicy.service_year)} year{f.startDate ? '' : ' (add a start date to count their years)'}.{' '}
+                  <strong className="font-semibold text-foreground">{fromPolicy.days} days</strong> in {thisYear}, their {ordinal(fromPolicy.service_year)} year
+                  {f.startDate ? '' : ' (add a start date to count their years)'}.{' '}
                 </>
               )}
               {tierSummary(policy.tiers)}.
@@ -744,7 +876,10 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
                   type="button"
                   aria-pressed={on}
                   onClick={() => setWorkDays(on ? workDays.filter((x) => x !== day) : [...workDays, day])}
-                  className={cn('h-9 min-w-11 rounded-full border px-3 text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none', on ? 'border-primary bg-primary text-primary-foreground' : 'bg-background text-muted-foreground hover:bg-muted')}
+                  className={cn(
+                    'h-9 min-w-11 rounded-full border px-3 text-sm font-medium transition focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                    on ? 'border-primary bg-primary text-primary-foreground' : 'bg-background text-muted-foreground hover:bg-muted',
+                  )}
                 >
                   {new Date(Date.UTC(2026, 0, 4 + day)).toLocaleDateString(undefined, { weekday: 'short', timeZone: 'UTC' })}
                 </button>
@@ -756,10 +891,23 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
         <span className="text-xs text-muted-foreground">Used for lateness, overtime and counting leave days.</span>
       </fieldset>
       <div className="grid grid-cols-[repeat(auto-fit,minmax(12rem,1fr))] gap-4">
-        <FormField label={employee?.has_kiosk_pin ? 'New kiosk PIN' : 'Kiosk PIN'} hint={employee?.has_kiosk_pin ? 'Leave empty to keep the current one' : 'For clocking in at the shared device. 4–8 digits.'} error={!pinOk ? '4 to 8 digits' : undefined}>
-          <PasswordInput inputMode="numeric" autoComplete="new-password" maxLength={8} value={f.kioskPin} disabled={removePin} onChange={(e) => set('kioskPin')(e.target.value.replace(/\D/g, ''))} />
+        <FormField
+          label={employee?.has_kiosk_pin ? 'New kiosk PIN' : 'Kiosk PIN'}
+          hint={employee?.has_kiosk_pin ? 'Leave empty to keep the current one' : 'For clocking in at the shared device. 4–8 digits.'}
+          error={!pinOk ? '4 to 8 digits' : undefined}
+        >
+          <PasswordInput
+            inputMode="numeric"
+            autoComplete="new-password"
+            maxLength={8}
+            value={f.kioskPin}
+            disabled={removePin}
+            onChange={(e) => set('kioskPin')(e.target.value.replace(/\D/g, ''))}
+          />
         </FormField>
-        {employee?.has_kiosk_pin && <CheckboxField className="self-center" label="Remove their kiosk PIN" checked={removePin} onCheckedChange={(v) => setRemovePin(!!v)} />}
+        {employee?.has_kiosk_pin && (
+          <CheckboxField className="self-center" label="Remove their kiosk PIN" checked={removePin} onCheckedChange={(v) => setRemovePin(!!v)} />
+        )}
       </div>
       <FormField label="How they’re paid" hint="Bank account or mobile money number, for payroll. Only admins see this.">
         <Input maxLength={1000} value={f.paymentDetails} onChange={(e) => set('paymentDetails')(e.target.value)} />
@@ -775,7 +923,7 @@ function EmployeeForm({ employee, employees, currency, onDone }: { employee?: Em
           Cancel
         </Button>
         <Button type="submit" disabled={!valid}>
-          {employee ? 'Save' : 'Add person'}
+          {employee ? 'Save' : 'Add employee'}
         </Button>
       </FormActions>
     </form>
@@ -800,6 +948,7 @@ function EmployeePanel({ id, employees, isAdmin, currency, onClose }: { id: stri
       {!data && !error && <LoadingRows rows={4} />}
       {data && (
         <div className="flex flex-col gap-5">
+          {data.user_id && <Link className="text-sm underline" to={`/people/${data.user_id}`}>View in People</Link>}
           {isAdmin && (
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" onClick={() => setEditing(true)}>

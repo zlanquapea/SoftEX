@@ -50,6 +50,9 @@
         }
       ],
       "expo-secure-store",
+      ["expo-local-authentication", {"faceIDPermission":"Use Face ID for an optional device check before clocking in or out."}],
+      ["expo-camera", {"cameraPermission":"Scan the office QR code or take photos for messages.", "recordAudioAndroid":false}],
+      ["expo-location", {"locationWhenInUsePermission":"Attach your location to a clock entry when you choose."}],
       [
         "expo-audio",
         {

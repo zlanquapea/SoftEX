@@ -158,7 +158,7 @@ export function createApp(options: AppOptions = {}): SoftexApp {
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-Frame-Options', 'DENY');
     // Küü itself may use the microphone and screen sharing (voice notes, meeting recordings); nothing embedded may.
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), display-capture=(self), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), display-capture=(self), geolocation=(self)');
     // Over HTTPS, tell browsers never to fall back to plain HTTP for this site.
     if (config.secureCookies) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     // Nothing the API returns is a page: a baseline that blocks everything. Routes that serve user files set their own, stricter-for-content policy.

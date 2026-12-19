@@ -49,7 +49,7 @@ describe('HR', () => {
     expect((await lead.agent.get('/api/hr/leave?scope=team&status=pending')).body).toHaveLength(1);
     await lead.agent.post(`/api/hr/leave/${req.id}/decision`).send({ decision: 'approved' }).expect(200);
     expect((await staff.agent.get('/api/notifications')).body.notifications[0].title).toContain('was approved');
-    expect((await staff.agent.get('/api/hr/me')).body.balance).toMatchObject({ allowance: 10, taken: 5, remaining: 5 });
+    expect((await staff.agent.get('/api/hr/me?year=' + start.slice(0, 4))).body.balance).toMatchObject({ allowance: 10, taken: 5, remaining: 5 });
 
     // Everyone sees who is away, but not why.
     const away = (await other.agent.get(`/api/hr/away?from=${start}`)).body;

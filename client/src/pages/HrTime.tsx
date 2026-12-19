@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
@@ -170,12 +170,16 @@ const elapsed = (fromIso: string, now: number) => {
 // ---------- Your clock ----------
 
 /** Clock in and out, with a live timer, today's and this week's hours, and lateness against your schedule. */
-export function ClockCard() {
+export function ClockCard({ field = false }: { field?: boolean }) {
   const act = useAction();
   const currency = useSession().me!.workspace.currency ?? 'USD';
   const { data, error, reload } = useApi<ClockData>('/hr/clock');
   const [note, setNote] = useState('');
-  const [noting, setNoting] = useState(false);
+  const { hash } = useLocation();
+  const siteCode = new URLSearchParams(hash.slice(1)).get('site') || undefined;
+  const [location,setLocation] = useState<{lat:number;lng:number}>();
+  const [locating,setLocating] = useState(false);
+  const [noting, setNoting] = useState(field);
   const [pinOpen, setPinOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const now = useNow(1000);
@@ -191,11 +195,12 @@ export function ClockCard() {
   const weekMinutes = (data.week_minutes ?? 0) - facts.minutes + todayMinutes;
   const punch = async (action: 'in' | 'out') => {
     setBusy(true);
-    const res = await act(() => api.post<{ action: string; at: string; late_minutes: number; today_minutes: number; closed_forgotten: string | null }>('/hr/clock', { action, note }));
+    const res = await act(() => api.post<{ action: string; at: string; late_minutes: number; today_minutes: number; closed_forgotten: string | null }>('/hr/clock', { action, note, location, siteCode }));
     setBusy(false);
     if (!res) return;
     setNote('');
     setNoting(false);
+    setLocation(undefined);
     if (res.closed_forgotten) notify(`Your last clock-in was left open, so it was closed at ${clockTime(res.closed_forgotten, tz)} that day. Ask your manager if that’s wrong.`, 'info');
     if (action === 'in') notify(res.late_minutes ? `Clocked in at ${clockTime(res.at, tz)} — ${duration(res.late_minutes)} after your start time` : `Clocked in at ${clockTime(res.at, tz)}. Have a good day!`, res.late_minutes ? 'info' : 'success');
     else notify(`Clocked out · ${duration(res.today_minutes)} today`, 'success');
@@ -222,14 +227,27 @@ export function ClockCard() {
           </div>
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:min-w-56">
             {open ? (
-              <Button size="lg" variant="outline" className="clock-out h-14 text-base" disabled={busy} onClick={() => punch('out')}>
+              <Button size="lg" variant="outline" className="clock-out h-14 text-base" disabled={busy || locating} onClick={() => punch('out')}>
                 <Icon name="logout" data-icon="inline-start" /> Clock out
               </Button>
             ) : (
-              <Button size="lg" className="clock-in h-14 text-base" disabled={busy} onClick={() => punch('in')}>
+              <Button size="lg" className="clock-in h-14 text-base" disabled={busy || locating} onClick={() => punch('in')}>
                 <Icon name="clock" data-icon="inline-start" /> Clock in
               </Button>
             )}
+            {siteCode && <p className="text-xs">Site QR will be checked when you clock {open ? 'out' : 'in'}.</p>}
+            {noting && <>
+              <p className="max-w-60 text-xs text-muted-foreground">Optional GPS coordinates will be saved with this clock entry and visible to attendance reviewers.</p>
+              <Button size="sm" variant="outline" disabled={busy || locating} onClick={()=>{
+                if(location) return setLocation(undefined);
+                if(!navigator.geolocation) return notify('Location unavailable. Use a secure connection.', 'warning');
+                setLocating(true);
+                navigator.geolocation.getCurrentPosition(({coords})=>{
+                  setLocation({lat:coords.latitude,lng:coords.longitude});
+                  setLocating(false);
+                },()=>{setLocating(false);notify('Location unavailable. Check device permissions.', 'warning');},{timeout:10000});
+              }}>{locating ? 'Locating…' : location ? 'Remove GPS · '+location.lat.toFixed(4)+', '+location.lng.toFixed(4) : 'Attach GPS location'}</Button>
+            </>}
             {noting ? (
               <Input autoFocus maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} placeholder={open ? 'e.g. Leaving early for the clinic' : 'e.g. Working from the warehouse'} aria-label="Note for your manager" />
             ) : (
@@ -568,6 +586,68 @@ function DecideForm({ deciding, onDone, onCancel }: { deciding: NonNullable<Deci
 }
 
 type RegisterFilter = 'all' | 'in' | 'late' | 'absent' | 'away';
+export function TeamToday({ leave, overtime }: { leave: number; overtime: number }) {
+  const { data, error, reload } = useApi<Register>('/hr/attendance');
+  useRealtime((e) => e.type === 'hr.updated' && reload());
+  useEffect(() => {
+    const timer = window.setInterval(reload, 60_000);
+    return () => window.clearInterval(timer);
+  }, [reload]);
+  if (error) return <ErrorState error={error} retry={reload} />;
+  if (!data) return <LoadingRows rows={4} />;
+  const s = data.summary;
+  const groups = [
+    ['In now', s.in, 'bg-teal-500'],
+    ['Finished', s.done, 'bg-indigo-400'],
+    ['Expected', s.expected, 'bg-sky-400'],
+    ['Absent', s.absent, 'bg-rose-400'],
+    ['On leave', s.leave, 'bg-amber-400'],
+    ['Off duty', s.off, 'bg-slate-400'],
+  ] as const;
+  const total = groups.reduce((sum, [, count]) => sum + count, 0);
+  let offset = 0;
+  const stops = groups.map(([, count, color]) => {
+    const start = offset;
+    offset += 100 * count / (total || 1);
+    return `var(--color-${color.slice(3)}) ${start}% ${offset}%`;
+  });
+  return (
+    <section aria-label="Team today" className="flex flex-col justify-between gap-4 rounded-3xl border bg-card p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-heading text-lg font-semibold">Team today</h2>
+        <span className="text-xs text-muted-foreground">{dateLabel(data.date)} · {data.timezone}</span>
+      </div>
+      <div className="flex flex-wrap items-center justify-around gap-4">
+        <div className="grid size-28 place-items-center rounded-full bg-muted" style={{ backgroundImage: total ? `conic-gradient(${stops.join(',')})` : undefined }}>
+          <div className="grid size-[84px] content-center rounded-full bg-card text-center">
+            <strong className="text-2xl tabular-nums">{total}</strong>
+            <span className="text-xs text-muted-foreground">People</span>
+          </div>
+        </div>
+        <dl className="min-w-32 flex-1 space-y-1 text-sm">
+          {groups.map(([label, count, color]) => (
+            <div key={label} className="flex items-center justify-between gap-2">
+              <dt className="flex items-center gap-2"><span className={cn('size-2 rounded-full', color)} />{label}</dt>
+              <dd className="font-semibold tabular-nums">{count}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+      <div className="divide-y border-t text-sm">
+        {([
+          ['Daily register', 'attendance', s.late + ' late'],
+          ['Leave requests', 'team', leave + ' pending'],
+          ['Overtime', 'attendance&view=overtime', overtime + ' pending'],
+        ] as const).map(([label, tab, hint]) => (
+          <Link key={tab} to={`?tab=${tab}`} className="flex items-center gap-2 py-2 font-medium hover:underline">
+            {label}<span className="ml-auto text-xs text-muted-foreground">{hint}</span><Icon name="arrow" className="size-4" />
+          </Link>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 
 function DailyRegister({ isAdmin }: { isAdmin: boolean }) {
   const [date, setDate] = useState<string | null>(null);
