@@ -1175,6 +1175,51 @@ CREATE TABLE IF NOT EXISTS payslips (
   note TEXT NOT NULL DEFAULT ''
 );
 
+-- ===== Employee reviews, requests and attendance policies =====
+CREATE TABLE IF NOT EXISTS hr_reviews (
+  id TEXT PRIMARY KEY,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  reviewer_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  period TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  target REAL NOT NULL,
+  actual REAL NOT NULL,
+  feedback TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hr_requests (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  details TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  decided_by TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hr_requests ON hr_requests(workspace_id,employee_id);
+CREATE TABLE IF NOT EXISTS hr_installments (
+  id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL REFERENCES hr_requests(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  UNIQUE(request_id,run_id)
+);
+CREATE TABLE IF NOT EXISTS hr_shifts (
+  id TEXT PRIMARY KEY,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  work_date TEXT NOT NULL,
+  schedule_start TEXT NOT NULL,
+  schedule_end TEXT NOT NULL,
+  UNIQUE(employee_id,work_date)
+);
+CREATE TABLE IF NOT EXISTS hr_options (
+  id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  dual_leave INTEGER NOT NULL DEFAULT 0,
+  site_code TEXT,
+  expires_at TEXT
+);
+
 -- ===== Inventory and purchasing =====
 CREATE TABLE IF NOT EXISTS products (
   id TEXT PRIMARY KEY,

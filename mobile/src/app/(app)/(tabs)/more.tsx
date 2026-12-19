@@ -151,6 +151,7 @@ export default function More() {
         <Item icon="inboxCheck" label="Requests" to="/requests" />
         <Item icon="board" label="Workload" to="/workload" />
         <Item icon="clock" label="Later" to="/later" />
+        <Item icon="clock" label="HR and attendance" to="/hr" />
         <Item icon="calendar" label="Timesheet" to="/timesheet" />
       </NavGroup>
 
