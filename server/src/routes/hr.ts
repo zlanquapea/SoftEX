@@ -383,21 +383,18 @@ export function hrRouter(ctx: Ctx) {
       req.query,
     );
     const me = await myEmployee(auth);
-    let ids: string[] | null;
-    if (q.scope === 'all') {
-      adminOnly(auth);
-      ids = null;
-    } else if (q.scope === 'team') ids = isAdmin(auth) ? null : await reportIds(auth);
-    else ids = me ? [me.id] : [];
-    if (ids && !ids.length) return res.json([]);
-    const where = ['l.workspace_id = ?'];
-    const params: unknown[] = [auth.workspaceId];
-    if (ids) (where.push(`l.employee_id IN (${ids.map(() => '?').join(',')})`), params.push(...ids));
-    if (q.status) (where.push('l.status = ?'), params.push(q.status));
-    const rows = await db.all(
-      `SELECT l.*, e.name AS employee_name FROM leave_requests l JOIN employees e ON e.id = l.employee_id WHERE ${where.join(' AND ')} ORDER BY l.start_date DESC LIMIT 500`,
-      ...(params as never[]),
-    );
+    if (q.scope === 'all') adminOnly(auth);
+    // Whose requests: everyone's (admins), a manager's direct reports, or your own. Each is a fixed query,
+    // with every value a placeholder; a status of '' means any status.
+    const who = q.scope === 'all' || (q.scope === 'team' && isAdmin(auth)) ? 'everyone' : q.scope === 'team' ? 'team' : 'mine';
+    if (who !== 'everyone' && !me) return res.json([]);
+    const select = 'SELECT l.*, e.name AS employee_name FROM leave_requests l JOIN employees e ON e.id = l.employee_id WHERE l.workspace_id = ?';
+    const tail = "AND (? = '' OR l.status = ?) ORDER BY l.start_date DESC LIMIT 500";
+    const status = q.status ?? '';
+    const rows =
+      who === 'everyone'
+        ? await db.all(`${select} ${tail}`, auth.workspaceId, status, status)
+        : await db.all(`${select} AND ${who === 'team' ? 'e.manager_id' : 'l.employee_id'} = ? ${tail}`, auth.workspaceId, me!.id, status, status);
     res.json(rows.map((l) => ({ ...serializeLeave(l), employee_name: l.employee_name })));
   });
 
