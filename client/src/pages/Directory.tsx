@@ -144,6 +144,11 @@ export function PersonView() {
               {p.focus_until && new Date(p.focus_until) > new Date() && ` until ${new Date(p.focus_until).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`}
             </p>
           </div>
+          {['admin', 'owner'].includes(me!.role) && p.role !== 'guest' && !me!.workspace.disabled_apps?.includes('hr') && (
+            <Link to={`/hr?tab=people&account=${p.id}`} className={buttonVariants({ variant: 'outline' })}>
+              HR employee record
+            </Link>
+          )}
           {isMe ? (
             <Link to="/settings" className={buttonVariants({ variant: 'outline' })}>
               Edit profile

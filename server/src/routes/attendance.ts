@@ -42,6 +42,10 @@ export interface DayFacts {
 }
 
 /** Each person's working pattern, with safe defaults for anything unset. */
+function withShift(e: Row, shift?: Row | null): Row {
+  return shift ? {...e, schedule_start:shift.schedule_start, schedule_end:shift.schedule_end} : e;
+}
+
 export function scheduleOf(e: Row) {
   const days = parseWorkDays(e.work_days);
   return {
@@ -173,8 +177,7 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
   const paidKinds = paidKindsOf(ws);
   const payHolidays = !!Number(ws?.hr_pay_holidays ?? 1);
   const leave = (await db.all("SELECT kind, start_date, end_date FROM leave_requests WHERE employee_id = ? AND status = 'approved' AND start_date <= ? AND end_date >= ?", e.id, last, first)).filter((l) => paidKinds.includes(l.kind));
-  const schedule = scheduleOf(e);
-  const dayLength = scheduledMinutes(schedule);
+  const shifts = new Map((await db.all('SELECT * FROM hr_shifts WHERE employee_id=? AND work_date BETWEEN ? AND ?',e.id,first,last)).map(x => [x.work_date,x]));
   const approval = !!Number(ws?.hr_overtime_approval ?? 1);
   const payDeclined = ws?.hr_declined_overtime !== 'unpaid';
   const decisions = new Map((await db.all('SELECT * FROM overtime_decisions WHERE employee_id = ? AND work_date >= ? AND work_date <= ?', e.id, first, last)).map((d) => [d.work_date as string, d]));
@@ -184,6 +187,9 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
     out.missed_clock_outs += day.filter((x) => !x.clock_out && date < today).length;
     const closed = day.filter((x) => x.clock_out);
     const employed = (!e.start_date || e.start_date <= date) && (!e.end_date || e.end_date >= date);
+    const assigned = withShift(e, shifts.get(date));
+    const schedule = scheduleOf(assigned);
+    const dayLength = scheduledMinutes(schedule);
     const workDay = schedule.days.includes(weekday(date));
     if (employed && workDay) {
       if (holidays.has(date)) {
@@ -191,7 +197,7 @@ export async function payableHours(db: Database, workspaceId: string, e: Row, fi
       } else if (!day.length && leave.some((l) => l.start_date <= date && l.end_date >= date)) out.leave_minutes += dayLength;
     }
     if (!closed.length) continue;
-    const f = dayFacts({ date, employee: { ...e, start_date: null, end_date: null }, sessions: closed, onLeave: false, holiday: holidays.get(date) ?? null, settings });
+    const f = dayFacts({ date, employee: { ...assigned, start_date: null, end_date: null }, sessions: closed, onLeave: false, holiday: holidays.get(date) ?? null, settings });
     out.regular_minutes += f.minutes - f.overtime_minutes;
     if (!f.overtime_minutes) continue;
     const d = decisions.get(date);
@@ -330,7 +336,8 @@ export function attendanceRouter(ctx: Ctx) {
     }
     await changed(workspaceId);
     const sessions = await db.all('SELECT * FROM attendance WHERE employee_id = ? AND work_date = ?', employee.id, today);
-    const facts = dayFacts({ date: today, employee, sessions, onLeave: false, holiday: null, settings });
+    const assigned = withShift(employee, await db.get('SELECT * FROM hr_shifts WHERE employee_id=? AND work_date=?',employee.id,today));
+    const facts = dayFacts({ date: today, employee:assigned, sessions, onLeave: false, holiday: null, settings });
     return { action: doing, at, name: employee.name, today_minutes: facts.minutes, late_minutes: doing === 'in' && sessions.length === 1 ? facts.late_minutes : 0, closed_forgotten: closedForgotten };
   };
   const wallClockLabel = (iso: string, tz: string) => {
@@ -365,11 +372,12 @@ export function attendanceRouter(ctx: Ctx) {
   const summarize = async (workspaceId: string, employees: Row[], first: string, last: string, settings: HrSettings) => {
     const ids = employees.map((e) => e.id as string);
     const [holidays, leave, sessions] = await Promise.all([holidaysBetween(workspaceId, first, last), leaveDays(workspaceId, ids, first, last), sessionsBetween(workspaceId, ids, first, last)]);
+    const shifts = new Map((await db.all('SELECT s.* FROM hr_shifts s JOIN employees e ON s.employee_id=e.id WHERE e.workspace_id=? AND s.work_date BETWEEN ? AND ?',workspaceId, first,last)).map(x => [x.employee_id+'|'+x.work_date,x]));
     const days = eachDay(first, last);
     return employees.map((e) => {
-      const facts = days.map((date) => dayFacts({ date, employee: e, sessions: sessions.get(`${e.id}|${date}`) ?? [], onLeave: leave.get(e.id)?.has(date) ?? false, holiday: holidays.get(date) ?? null, settings }));
+      const facts = days.map((date) => dayFacts({ date, employee: withShift(e,shifts.get(e.id+'|'+date)), sessions: sessions.get(`${e.id}|${date}`) ?? [], onLeave: leave.get(e.id)?.has(date) ?? false, holiday: holidays.get(date) ?? null, settings }));
       const count = (status: DayFacts['status']) => facts.filter((f) => f.status === status).length;
-      const s = scheduleOf(e);
+      const s = scheduleOf(first === last ? withShift(e,shifts.get(e.id+'|'+first)) : e);
       return {
         employee: { id: e.id, name: e.name, user_id: e.user_id, job_title: e.job_title, department: e.department },
         schedule: s,
@@ -432,7 +440,7 @@ export function attendanceRouter(ctx: Ctx) {
       timezone: settings.timezone,
       grace_minutes: settings.grace,
       today,
-      schedule: scheduleOf(me),
+      schedule: scheduleOf(withShift(me,await db.get('SELECT * FROM hr_shifts WHERE employee_id=? AND work_date=?',me.id,today))),
       open: open ? serializeSession(open) : null,
       forgotten: !!open && todayFacts.date !== open.work_date,
       today_facts: todayFacts,
@@ -445,10 +453,13 @@ export function attendanceRouter(ctx: Ctx) {
   r.post('/hr/clock', async (req, res) => {
     const auth = authOf(req);
     await guard(auth);
-    const b = parse(z.object({ action: z.enum(['in', 'out']), note: z.string().trim().max(300).default('') }), req.body);
+    const b = parse(z.object({ action: z.enum(['in', 'out']), siteCode:z.string().max(128).optional(), location:z.object({lat:z.number().min(-90).max(90),lng:z.number().min(-180).max(180)}).optional(), note: z.string().trim().max(300).default('') }), req.body);
     const me = await myEmployee(auth);
     if (!me) throw badRequest('Your account isn’t linked to an employee record yet. Ask an admin to add you in HR.');
-    res.json(await punch(auth.workspaceId, me, b.action, 'self', b.note));
+    if (b.siteCode && !await db.get('SELECT 1 FROM hr_options WHERE id=? AND site_code=? AND expires_at>?',auth.workspaceId,b.siteCode,now())) throw badRequest('Site code expired or invalid. Scan the latest code.');
+    const gps = b.location ? 'GPS ' + b.location.lat.toFixed(5) + ', ' + b.location.lng.toFixed(5) : '';
+    const note = [b.siteCode && 'Site QR', gps, b.note].filter(Boolean).join(' · ');
+    res.json(await punch(auth.workspaceId, me, b.action, 'self', note));
   });
 
   /** Set your own kiosk PIN (admins can also set anyone's from their employee record). */
